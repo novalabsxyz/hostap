@@ -74,11 +74,40 @@ int nan_parse_attrs(struct nan_data *nan, const u8 *data, size_t len,
 
 	while (end - pos > 3) {
 		u8 id = *pos++;
-		u16 attr_len = WPA_GET_LE16(pos);
+		u16 attr_len;
 
+		/*
+		 * IEEE 802.11 MME (Element ID 0x4C = 76) uses the standard
+		 * element format: [ID:1][Length:1][payload:Length].
+		 * NAN attributes use [ID:1][Length:2-LE][payload:Length].
+		 * An MME is added after the NAN attributes in group-addressed
+		 * SDF/NAF frames when management frame protection is used.
+		 * The MME might not be removed from the frame (e.g., if an IGTK
+		 * is not installed), so parse it with the correct 1-byte length
+		 * field and skip it so the LE16 NAN length reader does not
+		 * misinterpret the element length + next byte as a large value.
+		 */
+		if (id == 0x4C) {
+			u8 elem_len;
+
+			if (end - pos < 1)
+				break;
+			elem_len = *pos;
+			wpa_printf(MSG_DEBUG,
+				   "NAN: Skipping 802.11 MME (0x4C) len=%u",
+				   elem_len);
+			pos += 1 + elem_len;
+			continue;
+		}
+
+		attr_len = WPA_GET_LE16(pos);
 		pos += 2;
-		if (attr_len > end - pos)
-			goto fail;
+		if (attr_len > end - pos) {
+			wpa_printf(MSG_DEBUG,
+				   "NAN: Truncated attribute %u (len %u; left %zu), skipping",
+				   id, attr_len, end - pos);
+			break;
+		}
 
 		switch (id) {
 		case NAN_ATTR_SDEA:
@@ -243,11 +272,61 @@ int nan_parse_attrs(struct nan_data *nan, const u8 *data, size_t len,
 			attrs->ndpe = pos;
 			attrs->ndpe_len = attr_len;
 			break;
+		case NAN_ATTR_PBEA:
+			/* Validate minimal PBEA length: control (1) */
+			if (attr_len < 1)
+				break;
+			attrs->pbea = pos;
+			attrs->pbea_len = attr_len;
+			break;
+		case NAN_ATTR_IRSA:
+			if (attr_len < 1 ||
+			    pos[0] != NAN_IRSA_CIPHER_VER_SIPHASH_2_4)
+				break;
+
+			/*
+			 * Cipher Version (1) + Nonce (8) + Tag (1 * 8) minimum.
+			 * Tag length is not fixed here as it can contain
+			 * multiple tags.
+			 */
+			if (attr_len <
+			    1 + NAN_NIRA_NONCE_LEN + NAN_NIRA_TAG_LEN)
+				break;
+
+			attrs->irsa = pos;
+			attrs->irsa_len = attr_len;
+			break;
+		case NAN_ATTR_RSIA:
+			/*
+			 * Requestor Instance ID (1) + RSID Control (1) +
+			 * RSID Number (1) + RSID List (RSID Number * 6).
+			 * Minimum RSID List length is 0?
+			 * Assuming at least 1+1+1 = 3 bytes.
+			 */
+			if (attr_len < 3)
+				break;
+
+			attrs->rsia = pos;
+			attrs->rsia_len = attr_len;
+			break;
+		case NAN_ATTR_RKA:
+			attrs->rka = pos;
+			attrs->rka_len = attr_len;
+			break;
+		case NAN_ATTR_CONN_CAPA:
+			if (attr_len < 2)
+				break;
+
+			attrs->conn_capa = WPA_GET_LE16(pos);
+			attrs->conn_capa_valid = true;
+			wpa_printf(MSG_DEBUG,
+				   "NAN: Parsed connection capability: 0x%04x",
+				   attrs->conn_capa);
+			break;
 		case NAN_ATTR_MASTER_INDICATION:
 		case NAN_ATTR_CLUSTER:
 		case NAN_ATTR_NAN_ATTR_SERVICE_ID_LIST:
 		case NAN_ATTR_SDA:
-		case NAN_ATTR_CONN_CAPA:
 		case NAN_ATTR_WLAN_INFRA:
 		case NAN_ATTR_P2P_OPER:
 		case NAN_ATTR_IBSS:
@@ -314,9 +393,14 @@ bool nan_is_naf(const struct ieee80211_mgmt *mgmt, size_t len)
 
 	subtype = mgmt->u.action.u.naf.subtype;
 
+	/*
+	 * NDP and NDL subtypes are sent protected when there is a secure NDP
+	 * with the peer, so they may also arrive as Protected Dual of Public
+	 * Action frames.
+	 */
 	if (mgmt->u.action.category != WLAN_ACTION_PUBLIC &&
-	    !(subtype >= NAN_SUBTYPE_DATA_PATH_REQUEST &&
-	      subtype <= NAN_SUBTYPE_DATA_PATH_TERMINATION &&
+	    !(((subtype >= NAN_SUBTYPE_DATA_PATH_REQUEST &&
+		subtype <= NAN_SUBTYPE_CONNECTION_MGMT)) &&
 	      mgmt->u.action.category == WLAN_ACTION_PROTECTED_DUAL)) {
 		wpa_printf(MSG_DEBUG, "NAN: Invalid action category for NAF");
 		return false;
@@ -358,6 +442,15 @@ int nan_parse_naf(struct nan_data *nan, const struct ieee80211_mgmt *mgmt,
 			       mgmt->u.action.u.naf.variable,
 			       len - IEEE80211_MIN_ACTION_LEN(naf),
 			       &msg->attrs);
+}
+
+
+/* Add NAN Connection Capability attribute (Wi-Fi Aware R5 spec, Table 78) */
+void nan_add_conn_capa_attr(struct wpabuf *buf, u16 capa_bitmap)
+{
+	wpabuf_put_u8(buf, NAN_ATTR_CONN_CAPA);
+	wpabuf_put_le16(buf, 2);
+	wpabuf_put_le16(buf, capa_bitmap);
 }
 
 
@@ -429,6 +522,10 @@ int nan_add_csia(struct wpabuf *buf, u8 capab, size_t cs_list_len,
 void nan_add_dev_capa_ext_attr(struct nan_data *nan, struct wpabuf *buf)
 {
 	u8 pairing_and_npk_caching = 0;
+	u8 byte2 = nan->cfg->dev_capa_ext_info_2;
+	bool wifi_gen_valid = nan->cfg->wifi_gen >= 4 &&
+		nan->cfg->wifi_gen <= 8;
+	u32 ext;
 
 	if (nan->cfg->pairing_cfg.pairing_setup)
 		pairing_and_npk_caching |=
@@ -436,15 +533,32 @@ void nan_add_dev_capa_ext_attr(struct nan_data *nan, struct wpabuf *buf)
 	if (nan->cfg->pairing_cfg.npk_caching)
 		pairing_and_npk_caching |=
 			NAN_DEV_CAPA_EXT_INFO_1_NPK_NIK_CACHING;
+	if (nan->cfg->pairing_cfg.pik_caching) {
+		pairing_and_npk_caching |=
+			NAN_DEV_CAPA_EXT_INFO_1_PIK_CACHING;
+		byte2 |= NAN_DEV_CAPA_EXT_INFO_2_PIK_SUPPORT;
+	}
+	if (wifi_gen_valid)
+		pairing_and_npk_caching |=
+			nan->cfg->wifi_gen <<
+			NAN_DEV_CAPA_EXT_INFO_1_WIFI_GEN_POS;
+
+	/* b16-b21 and the Maximum Service Specific Info length in b22-b37 */
+	ext = (byte2 & 0x3f) | ((u32) nan->cfg->max_ssi_len << 6);
 
 	if (!nan->cfg->dev_capa_ext_reg_info &&
-	    !pairing_and_npk_caching)
+	    !pairing_and_npk_caching && !ext)
 		return;
 
 	wpabuf_put_u8(buf, NAN_ATTR_DCEA);
-	wpabuf_put_le16(buf, 2);
+	wpabuf_put_le16(buf, ext ? 5 : 2);
 	wpabuf_put_u8(buf, nan->cfg->dev_capa_ext_reg_info);
 	wpabuf_put_u8(buf, pairing_and_npk_caching);
+	if (ext) {
+		wpabuf_put_u8(buf, ext & 0xff);
+		wpabuf_put_u8(buf, (ext >> 8) & 0xff);
+		wpabuf_put_u8(buf, (ext >> 16) & 0xff);
+	}
 }
 
 
@@ -927,7 +1041,7 @@ int nan_add_avail_attrs(struct nan_data *nan, u8 sequence_id,
 
 	while (map_ids_bitmap) {
 		struct nan_channels pot_chans;
-		u8 map_id = ffs(map_ids_bitmap) - 1;
+		u8 map_id = os_ffs(map_ids_bitmap) - 1;
 		u16 ctrl = map_id << NAN_AVAIL_CTRL_MAP_ID_POS |
 			NAN_AVAIL_CTRL_POTENTIAL_CHANGED;
 
@@ -1455,7 +1569,7 @@ static int nan_get_control_channel(struct nan_data *nan, u8 op_class,
 	if (!op || op_class > 130)
 		return -1;
 
-	idx = ffs(cbm) - 1;
+	idx = os_ffs(cbm) - 1;
 	if (idx < 0) {
 		wpa_printf(MSG_DEBUG,
 			   "NAN: No channel found in chan_bitmap 0x%04x for oper_class %u",
@@ -1491,7 +1605,7 @@ static int nan_get_control_channel(struct nan_data *nan, u8 op_class,
 		return -1;
 	}
 
-	idx = ffs(pri_cbm) - 1;
+	idx = os_ffs(pri_cbm) - 1;
 
 	if (op->bw == BW80 || op->bw == BW80P80)
 		return freq - 30 + idx * 20;
@@ -2040,4 +2154,166 @@ void nan_add_kde_hdr(struct wpabuf *buf, u32 kde, size_t data_len)
 	wpabuf_put_u8(buf, WLAN_EID_VENDOR_SPECIFIC);
 	wpabuf_put_u8(buf, RSN_SELECTOR_LEN + data_len);
 	RSN_SELECTOR_PUT(wpabuf_put(buf, RSN_SELECTOR_LEN), kde);
+}
+
+
+/**
+ * nan_pik_cache_init - Allocate a Pairwise Identity Key cache
+ * @max_entries: Maximum number of peers
+ * Returns: Cache or %NULL on failure
+ */
+struct nan_pik_cache * nan_pik_cache_init(unsigned int max_entries)
+{
+	struct nan_pik_cache *cache;
+
+	if (!max_entries)
+		return NULL;
+	cache = os_zalloc(sizeof(*cache));
+	if (!cache)
+		return NULL;
+	cache->entries = os_calloc(max_entries, sizeof(*cache->entries));
+	if (!cache->entries) {
+		os_free(cache);
+		return NULL;
+	}
+	cache->max_entries = max_entries;
+	return cache;
+}
+
+
+/**
+ * nan_pik_cache_deinit - Free a Pairwise Identity Key cache
+ * @cache: Cache from nan_pik_cache_init()
+ */
+void nan_pik_cache_deinit(struct nan_pik_cache *cache)
+{
+	if (!cache)
+		return;
+	bin_clear_free(cache->entries,
+		       cache->max_entries * sizeof(*cache->entries));
+	os_free(cache);
+}
+
+
+const struct nan_pik_cache_entry *
+nan_pik_cache_get(const struct nan_pik_cache *cache, const u8 *nmi_addr)
+{
+	size_t i;
+
+	if (!cache || !nmi_addr)
+		return NULL;
+	for (i = 0; i < cache->count; i++) {
+		if (ether_addr_equal(cache->entries[i].nmi_addr, nmi_addr))
+			return &cache->entries[i];
+	}
+	return NULL;
+}
+
+
+void nan_pik_cache_remove(struct nan_pik_cache *cache, const u8 *nmi_addr)
+{
+	const struct nan_pik_cache_entry *entry;
+	size_t idx;
+
+	entry = nan_pik_cache_get(cache, nmi_addr);
+	if (!entry)
+		return;
+	idx = entry - cache->entries;
+	os_memmove(&cache->entries[idx], &cache->entries[idx + 1],
+		   (cache->count - idx - 1) * sizeof(*entry));
+	cache->count--;
+	forced_memzero(&cache->entries[cache->count], sizeof(*entry));
+}
+
+
+/**
+ * nan_pik_cache_add - Add or update the Pairwise Identity of a peer
+ * @cache: PIK cache
+ * @nmi_addr: Peer NMI address
+ * @pik: Pairwise Identity Key
+ * @npk: NAN Pairing Key
+ * @npk_len: Length of @npk
+ * @akmp: AKMP used to establish the NPKSA
+ * Returns: 0 on success, -1 on failure
+ *
+ * The entry of the peer is the most recent one. When the cache is full, the
+ * least recently added entry is replaced.
+ */
+int nan_pik_cache_add(struct nan_pik_cache *cache, const u8 *nmi_addr,
+		      const u8 *pik, const u8 *npk, size_t npk_len, int akmp)
+{
+	struct nan_pik_cache_entry *entry;
+
+	if (!cache || !nmi_addr || !pik || !npk || !npk_len ||
+	    npk_len > PMK_LEN_MAX)
+		return -1;
+
+	nan_pik_cache_remove(cache, nmi_addr);
+	if (cache->count == cache->max_entries) {
+		wpa_printf(MSG_DEBUG, "NAN: PIK cache full, drop " MACSTR,
+			   MAC2STR(cache->entries[0].nmi_addr));
+		nan_pik_cache_remove(cache, cache->entries[0].nmi_addr);
+	}
+
+	entry = &cache->entries[cache->count++];
+	os_memcpy(entry->nmi_addr, nmi_addr, ETH_ALEN);
+	os_memcpy(entry->pik, pik, NAN_PIK_LEN);
+	os_memcpy(entry->npk, npk, npk_len);
+	entry->npk_len = npk_len;
+	entry->akmp = akmp;
+	wpa_printf(MSG_DEBUG, "NAN: PIK cached for " MACSTR, MAC2STR(nmi_addr));
+	return 0;
+}
+
+
+/**
+ * nan_set_pik_cache - Set the Pairwise Identity Key cache to use
+ * @nan: NAN data
+ * @cache: Cache owned by the caller, or %NULL to detach it
+ */
+void nan_set_pik_cache(struct nan_data *nan, struct nan_pik_cache *cache)
+{
+	if (nan)
+		nan->pik_cache = cache;
+}
+
+
+/**
+ * nan_pik_resolve_tag - Resolve a Pairing NAN Tag with the cached PIKs
+ * @nan: NAN data
+ * @peer_addr: NMI address the tag was derived with
+ * @nonce: Nonce from the IRSA
+ * @tag: Received NAN Tag
+ * @pik: Buffer for the matching Pairwise Identity Key
+ * Returns: true if a cached PIK produced @tag
+ *
+ * Wi-Fi Aware R5 Table 25: a PNTag is resolved by iterating the PIKs
+ * established with all paired peers.
+ */
+bool nan_pik_resolve_tag(struct nan_data *nan, const u8 *peer_addr,
+			 const u8 *nonce, const u8 *tag, u8 *pik)
+{
+	struct wpabuf *comp;
+	size_t i;
+	bool match = false;
+
+	if (!nan || !nan->pik_cache || !peer_addr || !nonce || !tag || !pik)
+		return false;
+
+	for (i = 0; i < nan->pik_cache->count && !match; i++) {
+		const u8 *cached = nan->pik_cache->entries[i].pik;
+
+		comp = nan_crypto_derive_irsa_tag(cached, NAN_PIK_LEN,
+						  peer_addr, nonce);
+		if (!comp)
+			continue;
+		if (os_memcmp_const(wpabuf_head(comp), tag,
+				    NAN_NIRA_TAG_LEN) == 0) {
+			os_memcpy(pik, cached, NAN_PIK_LEN);
+			match = true;
+		}
+		wpabuf_free(comp);
+	}
+
+	return match;
 }

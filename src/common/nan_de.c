@@ -14,10 +14,14 @@
 #include "utils/list.h"
 #include "crypto/crypto.h"
 #include "crypto/sha256.h"
+#include "ieee802_11_common.h"
 #include "ieee802_11_defs.h"
 #include "nan/nan.h"
 #include "nan_defs.h"
 #include "nan_de.h"
+
+static void nan_de_run_timer(struct nan_de *de);
+static void nan_de_retransmit_timer(void *eloop_ctx, void *timeout_ctx);
 
 const u8 nan_network_id[ETH_ALEN] =
 { 0x51, 0x6f, 0x9a, 0x01, 0x00, 0x00 };
@@ -62,6 +66,8 @@ struct nan_de_service {
 	struct os_reltime pause_state_end;
 	u8 sel_peer_id;
 	u8 sel_peer_addr[ETH_ALEN];
+	/* The channel peer was discovered on */
+	unsigned int pause_peer_freq;
 
 	/* Publish state - channel iteration */
 	bool in_multi_chan;
@@ -74,6 +80,7 @@ struct nan_de_service {
 	bool is_pr;
 	bool listen_stopped;
 	bool sync;
+	bool discover_sync;
 
 	/* Filters */
 	struct wpabuf *matching_filter_tx;
@@ -119,6 +126,10 @@ enum nan_de_flush_tracked_tx_reason {
 	NAN_DE_FLUSH_TRACKED_TX_WAIT_EXPIRED,
 };
 
+/* Maximum number of associated self NIKs to store for a peer/group NIK entry */
+#define NAN_DE_MAX_ASSOC_NIKS 16
+#define NAN_RSID_MAX_RETRIES 3
+
 struct nan_de {
 	u8 nmi[ETH_ALEN];
 	u8 cluster_id[ETH_ALEN];
@@ -142,6 +153,35 @@ struct nan_de {
 	struct os_reltime suspend_cycle_start;
 
 	int dw_freq;
+
+	/* USD SDF retransmit state - periodic retransmissions within the ROC
+	 * window to improve reception probability for sync peers. Only
+	 * active for non-cluster (USD) services that opted in via
+	 * discover_sync; see nan_de_usd_retransmit_allowed().
+	 *
+	 * The addressing and frequency of the original SDF are captured so
+	 * that each retransmission is identical to it.
+	 */
+#define NAN_USD_RETRANSMIT_INTERVAL_MS 12
+	struct nan_de_service *retransmit_srv;
+	struct wpabuf *retransmit_buf;
+	u8 retransmit_dst[ETH_ALEN];
+	u8 retransmit_src[ETH_ALEN];
+	u8 retransmit_bssid[ETH_ALEN];
+	unsigned int retransmit_freq;
+	unsigned int retransmit_wait_ms;
+	struct os_reltime retransmit_start;
+
+	/* State for immediate response optimization */
+	u8 matched_nik[NAN_NIK_LEN];
+	bool matched_nik_set;
+	u8 matched_nik_type;
+	/*
+	 * Associated NIKs copied from the matched NIK entry (for PEER/GROUP
+	 * types). Used to build SN tags in the outgoing IRSA.
+	 */
+	u8 matched_assoc_niks[NAN_DE_MAX_ASSOC_NIKS][NAN_NIK_LEN];
+	size_t matched_assoc_nik_count;
 
 	/* RSSI threshold for close proximity, or zero if not limited */
 	int rssi_threshold;
@@ -173,6 +213,15 @@ bool nan_de_is_nan_network_id(const u8 *addr)
 bool nan_de_is_p2p_network_id(const u8 *addr)
 {
 	return ether_addr_equal(addr, p2p_network_id);
+}
+
+
+static struct nan_de_service * nan_de_get_service(const struct nan_de *de,
+						  int id)
+{
+	if (id < 1 || id > NAN_DE_MAX_SERVICE)
+		return NULL;
+	return de->service[id - 1];
 }
 
 
@@ -212,6 +261,8 @@ static void nan_de_service_free(struct nan_de_service *srv)
 	wpabuf_free(srv->srf);
 	os_free(srv->freq_list);
 	os_free(srv->cipher_suites_list);
+	os_free(srv->publish.pairing_setup_info);
+	os_free(srv->subscribe.pairing_setup_info);
 #ifdef CONFIG_NAN
 	nan_crypto_clear_pmkid_list(&srv->pmkid_list);
 #endif /* CONFIG_NAN */
@@ -380,9 +431,21 @@ void nan_de_flush(struct nan_de *de)
 }
 
 
-static void nan_de_pause_state(struct nan_de_service *srv, const u8 *peer_addr,
-			       u8 peer_id)
+static void nan_de_clear_retransmit(struct nan_de *de)
 {
+	eloop_cancel_timeout(nan_de_retransmit_timer, de, NULL);
+	de->retransmit_srv = NULL;
+	wpabuf_free(de->retransmit_buf);
+	de->retransmit_buf = NULL;
+}
+
+
+static void nan_de_pause_state(struct nan_de *de, struct nan_de_service *srv,
+			       const u8 *peer_addr, u8 peer_id,
+			       unsigned int peer_freq)
+{
+	bool was_paused = os_reltime_initialized(&srv->pause_state_end);
+
 	wpa_printf(MSG_DEBUG, "NAN: Start pauseState");
 	os_get_reltime(&srv->pause_state_end);
 	srv->pause_state_end.sec += 60;
@@ -391,6 +454,24 @@ static void nan_de_pause_state(struct nan_de_service *srv, const u8 *peer_addr,
 		srv->pause_state_end = srv->end_time;
 	os_memcpy(srv->sel_peer_addr, peer_addr, ETH_ALEN);
 	srv->sel_peer_id = peer_id;
+	srv->pause_peer_freq = peer_freq;
+
+	/* Stop retransmitting while listening for the peer's follow-up.
+	 * Ongoing TX keeps the ROC active and blocks the listen window.
+	 */
+	nan_de_clear_retransmit(de);
+
+	/* Clear the TX wait state so the listen ROC can start immediately
+	 * rather than waiting for the asynchronous cancel event.
+	 */
+	de->tx_wait_end_freq = 0;
+
+	/* Run the timer only on the initial pauseState entry. If the service
+	 * is already paused, the listen ROC may already be active, and
+	 * restarting it could interrupt an ongoing listen window.
+	 */
+	if (!was_paused)
+		nan_de_run_timer(de);
 }
 
 
@@ -401,6 +482,7 @@ static void nan_de_unpause_state(struct nan_de_service *srv)
 	srv->pause_state_end.usec = 0;
 	os_memset(srv->sel_peer_addr, 0, ETH_ALEN);
 	srv->sel_peer_id = 0;
+	srv->pause_peer_freq = 0;
 }
 
 
@@ -435,10 +517,81 @@ static struct wpabuf * nan_de_alloc_sdf(struct nan_de *de, const u8 *dst,
 }
 
 
+/**
+ * nan_de_usd_retransmit_allowed - Check USD SDF retransmit eligibility
+ * @de: NAN DE context
+ * @srv: Service to check
+ * Returns: Whether SDFs for this service may be retransmitted
+ *
+ * USD SDF retransmission is a reliability aid for an unsynchronized device
+ * trying to reach a synchronized peer, so it is an opt-in per service via
+ * discover_sync and limited to non-cluster (USD) operation.
+ */
+static bool nan_de_usd_retransmit_allowed(struct nan_de *de,
+					  struct nan_de_service *srv)
+{
+	return srv->discover_sync && !srv->sync && !srv->is_p2p &&
+		!srv->is_pr && !de->cluster_id_set;
+}
+
+
+static void nan_de_retransmit_timer(void *eloop_ctx, void *timeout_ctx)
+{
+	struct nan_de *de = eloop_ctx;
+	struct nan_de_service *srv = de->retransmit_srv;
+	struct os_reltime now, diff;
+	unsigned int elapsed_ms;
+
+	/* Stop if ROC ended or service was removed */
+	if (!de->tx_wait_end_freq || !srv || !de->retransmit_buf)
+		return;
+
+	/* Stop if the service became ineligible, e.g., the device joined a
+	 * cluster - retransmit is for opted-in USD services only.
+	 */
+	if (!nan_de_usd_retransmit_allowed(de, srv))
+		return;
+
+	/* Stop during pauseState. nan_de_pause_state() cancels the
+	 * timer directly, so this is an additional safeguard.
+	 */
+	if (os_reltime_initialized(&srv->pause_state_end))
+		return;
+
+	/* Compute elapsed ROC time and check if the window has expired. */
+	os_get_reltime(&now);
+	os_reltime_sub(&now, &de->retransmit_start, &diff);
+	elapsed_ms = os_reltime_in_ms(&diff);
+	if (elapsed_ms >= de->retransmit_wait_ms)
+		return;
+
+	wpa_printf(MSG_DEBUG,
+		   "NAN: USD retransmit SDF on freq=%u (srv id=%d) remaining=%ums",
+		   de->retransmit_freq, srv->id,
+		   de->retransmit_wait_ms - elapsed_ms);
+
+	/* Send with wait_time=0 to avoid accumulating TX cookies in the
+	 * kernel that would delay the subsequent listen ROC. Reuse the
+	 * addressing and frequency captured from the original SDF so that
+	 * the peer sees identical frames.
+	 */
+	if (de->cb.tx)
+		de->cb.tx(de->cb.ctx, de->retransmit_freq, 0,
+			  de->retransmit_dst, de->retransmit_src,
+			  de->retransmit_bssid, de->retransmit_buf,
+			  srv->id);
+
+	/* Re-arm for next interval */
+	eloop_register_timeout(0, NAN_USD_RETRANSMIT_INTERVAL_MS * 1000,
+			       nan_de_retransmit_timer, de, NULL);
+}
+
+
 static int nan_de_tx(struct nan_de *de, unsigned int freq,
 		     unsigned int wait_time,
 		     const u8 *dst, const u8 *src, const u8 *bssid,
-		     const struct wpabuf *buf,  u32 *cookie)
+		     const struct wpabuf *buf, u32 *cookie, int handle,
+		     bool allow_retransmit)
 {
 	struct nan_de_tracked_tx *tracked_tx = NULL;
 	int res;
@@ -453,7 +606,8 @@ static int nan_de_tx(struct nan_de *de, unsigned int freq,
 			return -1;
 	}
 
-	res = de->cb.tx(de->cb.ctx, freq, wait_time, dst, src, bssid, buf);
+	res = de->cb.tx(de->cb.ctx, freq, wait_time, dst, src, bssid, buf,
+			handle);
 	if (res < 0) {
 		if (tracked_tx) {
 			dl_list_del(&tracked_tx->list);
@@ -464,6 +618,30 @@ static int nan_de_tx(struct nan_de *de, unsigned int freq,
 
 	de->tx_wait_status_freq = freq;
 	de->tx_wait_end_freq = wait_time ? freq : 0;
+
+	/* Capture the SDF for USD retransmission. This is limited
+	 * to eligible multicast publish and subscribe SDFs.
+	 */
+	if (wait_time && freq) {
+		if (allow_retransmit) {
+			wpabuf_free(de->retransmit_buf);
+			de->retransmit_buf = wpabuf_dup(buf);
+			os_memcpy(de->retransmit_dst, dst, ETH_ALEN);
+			os_memcpy(de->retransmit_src, src, ETH_ALEN);
+			os_memcpy(de->retransmit_bssid, bssid, ETH_ALEN);
+			de->retransmit_freq = freq;
+			de->retransmit_wait_ms = wait_time;
+			os_get_reltime(&de->retransmit_start);
+		} else {
+			/* Not eligible, so drop any previously captured SDF
+			 * and stop the timer. This keeps a later frame from
+			 * reusing stale data and keeps a pending multicast
+			 * retransmit from interfering with an ongoing unicast
+			 * exchange.
+			 */
+			nan_de_clear_retransmit(de);
+		}
+	}
 
 	return res;
 }
@@ -489,19 +667,126 @@ static void nan_buf_add_npba(const struct nan_de *de,
 }
 
 
-static void nan_de_tx_sdf(struct nan_de *de, struct nan_de_service *srv,
-			  unsigned int wait_time,
-			  enum nan_service_control_type type,
-			  const u8 *dst, const u8 *a3, u8 req_instance_id,
-			  const struct wpabuf *ssi,
-			  const struct wpabuf *attrs,  u32 *cookie)
+struct wpabuf * nan_build_pbea(u16 extended_pbm,
+			       const u8 *pairing_setup_info,
+			       u16 pairing_setup_info_len)
 {
 	struct wpabuf *buf;
-	size_t len = 0, sda_len, sdea_len;
+	u8 control = 0;
+	size_t attr_len = 1; /* Control field */
+
+	if (!extended_pbm && !pairing_setup_info_len)
+		return NULL;
+
+	if (extended_pbm) {
+		control |= BIT(0);
+		attr_len += 2;
+	}
+	if (pairing_setup_info_len) {
+		control |= BIT(1);
+		attr_len += 2 + pairing_setup_info_len;
+	}
+
+	buf = wpabuf_alloc(NAN_ATTR_HDR_LEN + attr_len);
+	if (!buf)
+		return NULL;
+
+	wpabuf_put_u8(buf, NAN_ATTR_PBEA);
+	wpabuf_put_le16(buf, attr_len);
+	wpabuf_put_u8(buf, control);
+
+	if (extended_pbm)
+		wpabuf_put_le16(buf, extended_pbm);
+
+	if (pairing_setup_info_len) {
+		wpabuf_put_le16(buf, pairing_setup_info_len);
+		wpabuf_put_data(buf, pairing_setup_info,
+				pairing_setup_info_len);
+	}
+
+	return buf;
+}
+
+
+static size_t nan_pbea_len(const struct nan_de_service *srv)
+{
+	u16 extended_pbm;
+	u16 pairing_setup_info_len;
+	size_t len;
+
+	if (srv->type == NAN_DE_PUBLISH) {
+		extended_pbm = srv->publish.extended_pbm;
+		pairing_setup_info_len = srv->publish.pairing_setup_info_len;
+	} else {
+		extended_pbm = srv->subscribe.extended_pbm;
+		pairing_setup_info_len = srv->subscribe.pairing_setup_info_len;
+	}
+
+	if (!extended_pbm && !pairing_setup_info_len)
+		return 0;
+
+	len = NAN_ATTR_HDR_LEN + 1; /* attr header + Control field */
+	if (extended_pbm)
+		len += 2;
+	if (pairing_setup_info_len)
+		len += 2 + pairing_setup_info_len;
+
+	return len;
+}
+
+
+static void nan_buf_add_pbea(struct nan_de *de, struct nan_de_service *srv,
+			     struct wpabuf *buf)
+{
+	struct wpabuf *pbea;
+	const u8 *pairing_setup_info;
+	u16 extended_pbm;
+	u16 pairing_setup_info_len;
+
+	wpa_printf(MSG_DEBUG, "NAN: Add PBEA");
+
+	if (srv->type == NAN_DE_PUBLISH) {
+		extended_pbm = srv->publish.extended_pbm;
+		pairing_setup_info = srv->publish.pairing_setup_info;
+		pairing_setup_info_len = srv->publish.pairing_setup_info_len;
+	} else {
+		extended_pbm = srv->subscribe.extended_pbm;
+		pairing_setup_info = srv->subscribe.pairing_setup_info;
+		pairing_setup_info_len = srv->subscribe.pairing_setup_info_len;
+	}
+
+	pbea = nan_build_pbea(extended_pbm, pairing_setup_info,
+			      pairing_setup_info_len);
+	if (pbea) {
+		wpabuf_put_buf(buf, pbea);
+		wpabuf_free(pbea);
+	}
+}
+
+
+static size_t nan_de_sdf_attrs_put(struct wpabuf *buf, struct nan_de *de,
+				   struct nan_de_service *srv,
+				   enum nan_service_control_type type,
+				   u8 req_instance_id,
+				   const struct wpabuf *ssi,
+				   const struct wpabuf *attrs,
+				   const u8 *irsa_tag_tlv,
+				   u16 irsa_tag_tlv_len,
+				   bool is_unicast,
+				   bool *has_zero_rsid)
+{
+	size_t len = 0, sda_len, sdea_len, rsia_len = 0;
 	u8 ctrl = type;
 	u16 sdea_ctrl = 0;
-	const u8 *forced_addr;
 	size_t cs_num = int_array_len(srv->cipher_suites_list);
+	u8 *rsid_list = NULL;
+	u8 rsid_ctrl = 0; /* b0-b1: 00 = 48 bit RSID by SipHash-2-4 method */
+	u8 rsid_num = 0, rsid_list_len = 0;
+	bool zero_rsid = false;
+
+	/* Proxy attribute, proxy attribute length, and NMI address */
+	if (srv->publish.orig_id)
+		len += NAN_ATTR_HDR_LEN + ETH_ALEN;
 
 	/* Service Descriptor attribute */
 	sda_len = NAN_SERVICE_ID_LEN + 1 + 1 + 1;
@@ -520,30 +805,81 @@ static void nan_de_tx_sdf(struct nan_de *de, struct nan_de_service *srv,
 	    srv->close_proximity)
 		ctrl |= NAN_SRV_CTRL_DISCOVERY_RANGE_LIMITED;
 
+	if ((srv->type == NAN_DE_PUBLISH &&
+	     srv->publish.randomize_service_id) ||
+	    (srv->type == NAN_DE_SUBSCRIBE &&
+	     srv->subscribe.randomize_service_id)) {
+		ctrl |= NAN_SRV_CTRL_SERVICE_ID_RANDOMIZATION;
+		if (buf || has_zero_rsid) {
+			rsia_len = 1 + 1 + 1;
+			de->cb.rsia_get_rsids(de->cb.ctx, srv->service_id,
+					      irsa_tag_tlv, irsa_tag_tlv_len,
+					      &rsid_num, &rsid_list,
+					      &rsid_list_len, is_unicast,
+					      &zero_rsid);
+			if (has_zero_rsid && zero_rsid)
+				*has_zero_rsid = true;
+			rsia_len += rsid_list_len;
+			if (!buf) {
+				os_free(rsid_list);
+				rsid_list = NULL;
+			}
+		} else {
+			rsia_len = 1 + 1 + 1 + 6; /* Estimated RSID size */
+		}
+	}
+
 	len += NAN_ATTR_HDR_LEN + sda_len;
 
 	/* Service Descriptor Extension attribute */
 	sdea_len = 1 + 2;
 	if (ssi)
 		sdea_len += 2 + 4 + wpabuf_len(ssi);
-	len += NAN_ATTR_HDR_LEN + sdea_len;
+	if (srv->type == NAN_DE_PUBLISH) {
+		if (srv->publish.fsd)
+			sdea_ctrl |= NAN_SDEA_CTRL_FSD_REQ;
+		if (srv->publish.fsd_gas)
+			sdea_ctrl |= NAN_SDEA_CTRL_FSD_GAS;
+		if (srv->data_path || srv->pbm || srv->publish.extended_pbm)
+			sdea_ctrl |= NAN_SDEA_CTRL_DATA_PATH_REQ;
+		if (srv->publish.dp_type)
+			sdea_ctrl |= NAN_SDEA_CTRL_DATA_PATH_TYPE;
+		if (srv->publish.security_required || srv->pbm ||
+		    srv->publish.extended_pbm)
+			sdea_ctrl |= NAN_SDEA_CTRL_SECURITY_REQ;
+	}
+
+	if (srv->type == NAN_DE_SUBSCRIBE) {
+		if (srv->subscribe.dp_required || srv->pbm ||
+		    srv->subscribe.extended_pbm)
+			sdea_ctrl |= NAN_SDEA_CTRL_DATA_PATH_REQ;
+		if (srv->subscribe.dp_type)
+			sdea_ctrl |= NAN_SDEA_CTRL_DATA_PATH_TYPE;
+		if (srv->subscribe.security_required || srv->pbm ||
+		    srv->subscribe.extended_pbm)
+			sdea_ctrl |= NAN_SDEA_CTRL_SECURITY_REQ;
+	}
+	if (ssi || sdea_ctrl)
+		len += NAN_ATTR_HDR_LEN + sdea_len;
 
 	/* Element Container attribute */
 	if (srv->elems)
 		len += NAN_ATTR_HDR_LEN + 1 + wpabuf_len(srv->elems);
 
 	/* NPBA (dialog token, type and status, reason, pbm) */
-	if (srv->pbm && type != NAN_SRV_CTRL_FOLLOW_UP)
+	if (srv->pbm && type != NAN_SRV_CTRL_FOLLOW_UP) {
 		len += NAN_ATTR_HDR_LEN + 1 + 1 + 1 + 2;
+		len += nan_pbea_len(srv);
+	}
 
 	/* Reserve some additional space for extra attributes */
-	if (de->cb.add_extra_attrs)
+	if (de->cb.add_extra_attrs && !srv->publish.orig_id)
 		len += 256;
 
 	len += attrs ? wpabuf_len(attrs) : 0;
 
 	/* Cipher Suite Information Attribute */
-	if (srv->type == NAN_DE_PUBLISH && srv->cipher_suites_list) {
+	if (srv->cipher_suites_list) {
 		len += NAN_ATTR_HDR_LEN + sizeof(struct nan_cipher_suite_info) +
 			cs_num * sizeof(struct nan_cipher_suite);
 	}
@@ -557,15 +893,29 @@ static void nan_de_tx_sdf(struct nan_de *de, struct nan_de_service *srv,
 			list_len * (sizeof(struct nan_sec_ctxt) + PMKID_LEN);
 	}
 
-	buf = nan_de_alloc_sdf(de, dst, len, type);
+	/* Nothing to put it into, just return the expected length */
 	if (!buf)
-		return;
+		return len;
+
+	/* NAN Proxy Meta attribute */
+	if (srv->publish.orig_id) {
+		wpabuf_put_u8(buf, NAN_ATTR_PROXY_META);
+		wpabuf_put_le16(buf, len - NAN_ATTR_HDR_LEN);
+		wpabuf_put_data(buf, srv->publish.orig_nmi, ETH_ALEN);
+	}
 
 	/* Service Descriptor attribute */
 	wpabuf_put_u8(buf, NAN_ATTR_SDA);
 	wpabuf_put_le16(buf, sda_len);
-	wpabuf_put_data(buf, srv->service_id, NAN_SERVICE_ID_LEN);
-	wpabuf_put_u8(buf, srv->id); /* Instance ID */
+	if (ctrl & NAN_SRV_CTRL_SERVICE_ID_RANDOMIZATION) {
+		os_memset(wpabuf_put(buf, NAN_SERVICE_ID_LEN), 0,
+			  NAN_SERVICE_ID_LEN);
+	} else {
+		wpabuf_put_data(buf, srv->service_id, NAN_SERVICE_ID_LEN);
+	}
+	/* Instance ID */
+	wpabuf_put_u8(buf,
+		      srv->publish.orig_id ? srv->publish.orig_id : srv->id);
 	wpabuf_put_u8(buf, req_instance_id); /* Requestor Instance ID */
 	wpabuf_put_u8(buf, ctrl);
 
@@ -591,34 +941,42 @@ static void nan_de_tx_sdf(struct nan_de *de, struct nan_de_service *srv,
 	}
 
 	/* Service Descriptor Extension attribute */
-	if (srv->type == NAN_DE_PUBLISH || ssi) {
-		if (srv->type == NAN_DE_PUBLISH) {
-			if (srv->publish.fsd)
-				sdea_ctrl |= NAN_SDEA_CTRL_FSD_REQ;
-			if (srv->publish.fsd_gas)
-				sdea_ctrl |= NAN_SDEA_CTRL_FSD_GAS;
-			if (srv->gtk_required)
-				sdea_ctrl |= NAN_SDEA_CTRL_GTK_REQ;
-			if (srv->data_path) {
-				sdea_ctrl |= NAN_SDEA_CTRL_DATA_PATH_REQ;
-				if (srv->cipher_suites_list &&
-				    srv->security_required)
-					sdea_ctrl |= NAN_SDEA_CTRL_SECURITY_REQ;
-			}
+	if (srv->type == NAN_DE_PUBLISH) {
+		if (srv->gtk_required)
+			sdea_ctrl |= NAN_SDEA_CTRL_GTK_REQ;
+		if (srv->data_path) {
+			sdea_ctrl |= NAN_SDEA_CTRL_DATA_PATH_REQ;
+			if (srv->cipher_suites_list &&
+			    srv->security_required)
+				sdea_ctrl |= NAN_SDEA_CTRL_SECURITY_REQ;
 		}
+	}
 
-		if (sdea_ctrl || ssi) {
-			wpabuf_put_u8(buf, NAN_ATTR_SDEA);
-			wpabuf_put_le16(buf, sdea_len);
-			wpabuf_put_u8(buf, srv->id); /* Instance ID */
-			wpabuf_put_le16(buf, sdea_ctrl);
-			if (ssi) {
-				wpabuf_put_le16(buf, 4 + wpabuf_len(ssi));
-				wpabuf_put_be24(buf, OUI_WFA);
-				wpabuf_put_u8(buf, srv->srv_proto_type);
-				wpabuf_put_buf(buf, ssi);
-			}
+	if (sdea_ctrl || ssi) {
+		wpabuf_put_u8(buf, NAN_ATTR_SDEA);
+		wpabuf_put_le16(buf, sdea_len);
+		/* Instance ID */
+		wpabuf_put_u8(buf, srv->publish.orig_id ?
+			      srv->publish.orig_id : srv->id);
+		wpabuf_put_le16(buf, sdea_ctrl);
+		if (ssi) {
+			wpabuf_put_le16(buf, 4 + wpabuf_len(ssi));
+			wpabuf_put_be24(buf, OUI_WFA);
+			wpabuf_put_u8(buf, srv->srv_proto_type);
+			wpabuf_put_buf(buf, ssi);
 		}
+	}
+
+	if (ctrl & NAN_SRV_CTRL_SERVICE_ID_RANDOMIZATION) {
+		/* Randomized Service ID attribute */
+		wpabuf_put_u8(buf, NAN_ATTR_RSIA);
+		wpabuf_put_le16(buf, rsia_len);
+		wpabuf_put_u8(buf, srv->publish.orig_id ? srv->publish.orig_id :
+			      srv->id);
+		wpabuf_put_u8(buf, rsid_ctrl);
+		wpabuf_put_u8(buf, rsid_num);
+		wpabuf_put_data(buf, rsid_list, rsid_list_len);
+		os_free(rsid_list);
 	}
 
 	/* Element Container attribute */
@@ -629,13 +987,13 @@ static void nan_de_tx_sdf(struct nan_de *de, struct nan_de_service *srv,
 		wpabuf_put_buf(buf, srv->elems);
 	}
 
-	/* Use per-service source address if configured, otherwise use NMI */
-	forced_addr = srv->forced_addr_set ? srv->forced_addr : de->nmi;
-
-	if (srv->pbm && type != NAN_SRV_CTRL_FOLLOW_UP)
+	if (srv->pbm && type != NAN_SRV_CTRL_FOLLOW_UP) {
 		nan_buf_add_npba(de, srv, buf);
+		if (nan_pbea_len(srv))
+			nan_buf_add_pbea(de, srv, buf);
+	}
 
-	if (de->cb.add_extra_attrs)
+	if (de->cb.add_extra_attrs && !srv->publish.orig_id)
 		de->cb.add_extra_attrs(de->cb.ctx, buf);
 
 	if (attrs) {
@@ -643,7 +1001,7 @@ static void nan_de_tx_sdf(struct nan_de *de, struct nan_de_service *srv,
 		wpabuf_put_buf(buf, attrs);
 	}
 
-	if (srv->type == NAN_DE_PUBLISH && srv->cipher_suites_list) {
+	if (srv->cipher_suites_list) {
 		size_t i;
 
 		wpabuf_put_u8(buf, NAN_ATTR_CSIA);
@@ -674,8 +1032,240 @@ static void nan_de_tx_sdf(struct nan_de *de, struct nan_de_service *srv,
 		WPA_PUT_LE16(len_ptr, (u8 *) wpabuf_put(buf, 0) - len_ptr - 2);
 	}
 
-	nan_de_tx(de, srv->sync ? 0 : srv->freq, srv->sync ? 0 : wait_time,
-		  dst, forced_addr, a3, buf, cookie);
+	return len;
+}
+
+
+/**
+ * nan_de_generate_irsa_and_calc_len - Generate IRSA data and calculate length
+ * @de: NAN discovery engine context
+ * @irsa_nonce: Output buffer for generated nonce (NAN_NIRA_NONCE_LEN bytes)
+ * @irsa_tag_tlv: Output pointer to allocated tag TLV buffer
+ * @irsa_tag_tlv_len: Output length of tag TLV buffer
+ * Returns: Total IRSA length including header, or 0 if callback not set
+ *
+ * This function generates Identity Resolution Set data including:
+ * - Random nonce (8 bytes)
+ * - Tag TLVs for all possessed NIKs from all 3 lists (self, peer, group)
+ *   Each tag TLV entry contains: type(1) + count(1) + tags(8 bytes each)
+ */
+static size_t nan_de_generate_irsa_and_calc_len(struct nan_de *de,
+						u8 *irsa_nonce,
+						u8 **irsa_tag_tlv,
+						u16 *irsa_tag_tlv_len,
+						bool is_publisher)
+{
+	if (!de->cb.irsa_get_nonce_tag_tlv)
+		return 0;
+
+	*irsa_tag_tlv = NULL;
+	*irsa_tag_tlv_len = 0;
+	if (de->cb.irsa_get_nonce_tag_tlv(de->cb.ctx, irsa_nonce,
+					  irsa_tag_tlv, irsa_tag_tlv_len,
+					  is_publisher) < 0)
+		return 0;
+
+	return NAN_ATTR_HDR_LEN + 1 + NAN_NIRA_NONCE_LEN + *irsa_tag_tlv_len;
+}
+
+
+static void nan_de_irsa_attr_add(struct wpabuf *buf, const u8 *irsa_nonce,
+				 const u8 *irsa_tag_tlv, u16 irsa_tag_tlv_len)
+{
+	if (!irsa_tag_tlv_len)
+		return;
+
+	wpabuf_put_u8(buf, NAN_ATTR_IRSA);
+	wpabuf_put_le16(buf, 1 + NAN_NIRA_NONCE_LEN + irsa_tag_tlv_len);
+	wpabuf_put_u8(buf, NAN_IRSA_CIPHER_VER_SIPHASH_2_4);
+	wpabuf_put_data(buf, irsa_nonce, NAN_NIRA_NONCE_LEN);
+	wpabuf_put_data(buf, irsa_tag_tlv, irsa_tag_tlv_len);
+}
+
+
+static u8 * nan_de_build_unicast_irsa_tlv(struct nan_de *de,
+					 const u8 *irsa_nonce,
+					 u16 *irsa_tag_tlv_len)
+{
+	u8 *tlv, *pos;
+	size_t tlv_len;
+	u8 i, nik_count;
+	const u8 *niks[NAN_DE_MAX_ASSOC_NIKS + 1];
+
+	if (de->matched_nik_type == NAN_NIK_TYPE_SELF) {
+		/* DN-tag matched: respond with the matched self NIK */
+		niks[0] = de->matched_nik;
+		nik_count = 1;
+	} else if (de->matched_nik_type == NAN_NIK_TYPE_PEER &&
+		   de->matched_assoc_nik_count > 0) {
+		/* SN-tag matched: respond with first associated self NIK. */
+		niks[0] = de->matched_assoc_niks[0];
+		nik_count = 1;
+	} else if (de->matched_nik_type == NAN_NIK_TYPE_GROUP &&
+		   de->matched_assoc_nik_count > 0) {
+		/* GN-tag matched: respond with all associated self NIKs */
+		unsigned int n = de->matched_assoc_nik_count;
+
+		if (n > NAN_DE_MAX_ASSOC_NIKS)
+			n = NAN_DE_MAX_ASSOC_NIKS;
+		for (i = 0; i < n; i++)
+			niks[i] = de->matched_assoc_niks[i];
+		nik_count = (u8) n;
+	} else {
+		*irsa_tag_tlv_len = 0;
+		return NULL;
+	}
+
+	/* TLV: type(1) + count(1) + nik_count * tag_len */
+	tlv_len = 2 + nik_count * NAN_NIRA_TAG_LEN;
+	tlv = os_malloc(tlv_len);
+	if (!tlv) {
+		*irsa_tag_tlv_len = 0;
+		return NULL;
+	}
+
+	pos = tlv;
+	*pos++ = NAN_TAG_TYPE_SN;
+	*pos++ = nik_count;
+
+	for (i = 0; i < nik_count; i++) {
+		struct wpabuf *tag_buf;
+
+		tag_buf = nan_crypto_derive_irsa_tag(niks[i], NAN_NIK_LEN,
+						     de->nmi, irsa_nonce);
+		if (!tag_buf) {
+			wpa_printf(MSG_DEBUG,
+				   "NAN: Failed to derive SN tag for NIK %u",
+				   i);
+			os_free(tlv);
+			*irsa_tag_tlv_len = 0;
+			return NULL;
+		}
+		os_memcpy(pos, wpabuf_head(tag_buf), NAN_NIRA_TAG_LEN);
+		wpabuf_free(tag_buf);
+		pos += NAN_NIRA_TAG_LEN;
+	}
+
+	*irsa_tag_tlv_len = (u16) tlv_len;
+	return tlv;
+}
+
+
+static void nan_de_tx_sdf(struct nan_de *de, struct nan_de_service *srv,
+			  unsigned int wait_time,
+			  enum nan_service_control_type type,
+			  const u8 *dst, const u8 *a3, u8 req_instance_id,
+			  const struct wpabuf *ssi,
+			  const struct wpabuf *attrs, u32 *cookie,
+			  unsigned int peer_freq)
+{
+	struct wpabuf *buf;
+	const u8 *forced_addr;
+	size_t len = 0;
+	u8 irsa_nonce[NAN_NIRA_NONCE_LEN];
+	u8 *irsa_tag_tlv = NULL;
+	u16 irsa_tag_tlv_len = 0;
+	bool has_randomization = false;
+	bool unicast_frame = false;
+	bool has_zero_rsid = false;
+	bool allow_retransmit;
+	int retry;
+
+	if ((srv->type == NAN_DE_PUBLISH &&
+	     srv->publish.randomize_service_id) ||
+	    (srv->type == NAN_DE_SUBSCRIBE &&
+	     srv->subscribe.randomize_service_id))
+		has_randomization = true;
+
+	if (!ether_addr_equal(dst, nan_network_id) &&
+	    !ether_addr_equal(dst, p2p_network_id))
+		unicast_frame = true;
+
+	/* IRSA is included for service ID randomization and whenever NAN
+	 * Tags are available, e.g., for PKBST discovery.
+	 */
+	if (has_randomization || de->cb.irsa_get_nonce_tag_tlv) {
+		for (retry = 0; retry < NAN_RSID_MAX_RETRIES; retry++) {
+			os_free(irsa_tag_tlv);
+			irsa_tag_tlv = NULL;
+			irsa_tag_tlv_len = 0;
+			has_zero_rsid = false;
+
+			if (unicast_frame && de->matched_nik_set &&
+			    has_randomization) {
+				if (os_get_random(irsa_nonce,
+						  NAN_NIRA_NONCE_LEN) < 0) {
+					wpa_printf(MSG_DEBUG,
+						   "NAN: Failed to generate IRSA nonce");
+					os_memset(irsa_nonce, 0,
+						  NAN_NIRA_NONCE_LEN);
+				}
+				irsa_tag_tlv = nan_de_build_unicast_irsa_tlv(
+					de, irsa_nonce, &irsa_tag_tlv_len);
+
+				/* A PKBST peer has no associated legacy NIK. */
+				if (!irsa_tag_tlv_len)
+					nan_de_generate_irsa_and_calc_len(
+						de, irsa_nonce, &irsa_tag_tlv,
+						&irsa_tag_tlv_len,
+						srv->type == NAN_DE_PUBLISH);
+			} else {
+				nan_de_generate_irsa_and_calc_len(
+					de, irsa_nonce,
+					&irsa_tag_tlv, &irsa_tag_tlv_len,
+					srv->type == NAN_DE_PUBLISH);
+			}
+
+			/* Probe RSIDs before constructing the frame. */
+			nan_de_sdf_attrs_put(NULL, de, srv, type,
+					     req_instance_id, ssi, attrs,
+					     irsa_tag_tlv, irsa_tag_tlv_len,
+					     unicast_frame, &has_zero_rsid);
+			if (!has_zero_rsid)
+				break;
+
+			wpa_printf(MSG_DEBUG,
+				   "NAN: Retrying IRSA nonce generation (attempt %d) due to all-zero RSID",
+				   retry + 1);
+		}
+		if (has_zero_rsid)
+			wpa_printf(MSG_DEBUG,
+				   "NAN: Could not avoid all-zero RSID after %d attempts",
+				   NAN_RSID_MAX_RETRIES);
+
+		if (irsa_tag_tlv_len)
+			len += NAN_ATTR_HDR_LEN + 1 +
+				NAN_NIRA_NONCE_LEN + irsa_tag_tlv_len;
+	}
+
+	len += nan_de_sdf_attrs_put(NULL, de, srv, type, req_instance_id,
+				    ssi, attrs, irsa_tag_tlv,
+				    irsa_tag_tlv_len, unicast_frame, NULL);
+
+	buf = nan_de_alloc_sdf(de, dst, len, type);
+	if (!buf) {
+		os_free(irsa_tag_tlv);
+		return;
+	}
+
+	/* Build service attributes (SDA + SDEA + RSIA) */
+	nan_de_sdf_attrs_put(buf, de, srv, type, req_instance_id, ssi, attrs,
+			     irsa_tag_tlv, irsa_tag_tlv_len, unicast_frame,
+			     NULL);
+
+	nan_de_irsa_attr_add(buf, irsa_nonce, irsa_tag_tlv, irsa_tag_tlv_len);
+	os_free(irsa_tag_tlv);
+
+	/* Use per-service source address if configured, otherwise use NMI */
+	forced_addr = srv->forced_addr_set ? srv->forced_addr : de->nmi;
+	allow_retransmit = type != NAN_SRV_CTRL_FOLLOW_UP &&
+		nan_de_usd_retransmit_allowed(de, srv) &&
+		is_multicast_ether_addr(dst);
+	nan_de_tx(de,
+		  srv->sync ? 0 : (peer_freq ? peer_freq : srv->freq),
+		  srv->sync ? 0 : wait_time,
+		  dst, forced_addr, a3, buf, cookie, srv->id,
+		  allow_retransmit);
 	wpabuf_free(buf);
 }
 
@@ -780,8 +1370,29 @@ static void nan_de_tx_multicast(struct nan_de *de, struct nan_de_service *srv,
 	}
 
 	nan_de_tx_sdf(de, srv, wait_time, type, network_id, bssid,
-		      req_instance_id, srv->ssi, NULL, NULL);
+		      req_instance_id, srv->ssi, NULL, NULL, 0);
 	os_get_reltime(&srv->last_multicast);
+
+	/* Arm periodic retransmit for opted-in USD publish/subscribe to
+	 * improve reception probability within the ROC window.
+	 */
+	if (nan_de_usd_retransmit_allowed(de, srv) &&
+	    wait_time > NAN_USD_RETRANSMIT_INTERVAL_MS) {
+		de->retransmit_srv = srv;
+		eloop_cancel_timeout(nan_de_retransmit_timer, de, NULL);
+		eloop_register_timeout(0,
+				       NAN_USD_RETRANSMIT_INTERVAL_MS * 1000,
+				       nan_de_retransmit_timer, de, NULL);
+		wpa_printf(MSG_DEBUG,
+			   "NAN: USD retransmit armed: srv id=%d freq=%u wait=%u ms interval=%d ms",
+			   srv->id, srv->freq, wait_time,
+			   NAN_USD_RETRANSMIT_INTERVAL_MS);
+	} else {
+		wpa_printf(MSG_DEBUG,
+			   "NAN: USD retransmit not armed: discover_sync=%d sync=%d p2p=%d pr=%d cluster=%d wait_time=%u",
+			   srv->discover_sync, srv->sync, srv->is_p2p,
+			   srv->is_pr, de->cluster_id_set, wait_time);
+	}
 }
 
 
@@ -806,6 +1417,11 @@ static void nan_de_del_srv(struct nan_de *de, struct nan_de_service *srv,
 			   enum nan_de_reason reason)
 {
 	de->service[srv->id - 1] = NULL;
+
+	/* If this service was the retransmit target, cancel the timer */
+	if (de->retransmit_srv == srv)
+		nan_de_clear_retransmit(de);
+
 	nan_de_service_deinit(de, srv, reason);
 	de->num_service--;
 	if (de->num_service == 0)
@@ -854,8 +1470,10 @@ static int nan_de_next_multicast(struct nan_de *de, struct nan_de_service *srv,
 	if (!os_reltime_initialized(&srv->last_multicast))
 		return 0;
 
-	if (srv->type == NAN_DE_PUBLISH && srv->publish.ttl == 0)
-		return -1;
+	/* TTL=0 means publish indefinitely — do not block retransmissions.
+	 * Only stop scheduling when an explicit TTL has expired (handled
+	 * via end_time / nan_de_srv_expired).
+	 */
 
 	if (srv->type == NAN_DE_PUBLISH &&
 	    os_reltime_initialized(&srv->pause_state_end))
@@ -870,9 +1488,14 @@ static int nan_de_next_multicast(struct nan_de *de, struct nan_de_service *srv,
 	os_reltime_add_ms(&next, period);
 
 	if (srv->type == NAN_DE_PUBLISH) {
-		if (!de->tx_wait_end_freq && srv->publish.unsolicited &&
-		    os_reltime_before(&next, now))
+		/* If the announcement period elapsed, send the next
+		 * announcement immediately.
+		 */
+		if (os_reltime_before(&next, now))
 			return 0;
+		/* Otherwise, wait for the next publish state boundary if it
+		 * occurs before the next announcement is due.
+		 */
 		next = srv->next_publish_state;
 	}
 
@@ -905,6 +1528,12 @@ static int nan_de_srv_time_to_next(struct nan_de *de,
 		tmp = os_reltime_in_ms(&diff);
 		if (next == -1 || tmp < next)
 			next = tmp;
+		/* During pauseState, wake at max_listen intervals so the
+		 * publisher can start a listen ROC on each interval.
+		 */
+		tmp = de->max_listen;
+		if (next == -1 || tmp < next)
+			next = tmp;
 		return next;
 	}
 
@@ -914,7 +1543,10 @@ static int nan_de_srv_time_to_next(struct nan_de *de,
 
 	if (srv->type == NAN_DE_PUBLISH &&
 	    os_reltime_initialized(&srv->last_multicast)) {
-		/* Time out after one transmission (and wait for FSD) */
+		/* For explicit-TTL publishes: schedule expiry check shortly
+		 * after the first transmission (100 ms, or 1000 ms if waiting
+		 * for FSD follow-up).
+		 */
 		tmp = srv->publish.fsd ? 1000 : 100;
 		if (next == -1 || tmp < next)
 			next = tmp;
@@ -958,7 +1590,11 @@ static void nan_de_start_new_publish_state(struct nan_de *de,
 		srv->in_multi_chan = !srv->in_multi_chan;
 
 	/* Use same values for N and M. */
-	n = de->cfg.n_min + os_random() % (de->cfg.n_max - de->cfg.n_min);
+	if (de->cfg.n_max > de->cfg.n_min)
+		n = de->cfg.n_min +
+			os_random() % (de->cfg.n_max - de->cfg.n_min);
+	else
+		n = de->cfg.n_min;
 	srv->next_publish_duration = n * 100;
 
 	nan_de_set_publish_times(srv);
@@ -1062,6 +1698,31 @@ static void nan_de_timer(void *eloop_ctx, void *timeout_ctx)
 		}
 	}
 
+	/* Proactively clear tx_wait_end_freq if the ROC window has already
+	 * elapsed in wall-clock time. The kernel sends FRAME_WAIT_CANCEL
+	 * asynchronously, so nan_de_timer() can fire while tx_wait_end_freq
+	 * is still set even though the ROC is over. Without this check the
+	 * TX gate (tx_wait_end_freq == 0) blocks the next publish cycle until
+	 * FRAME_WAIT_CANCEL arrives - by which time nan_de_next_multicast()
+	 * no longer returns 0 and the TX is permanently suppressed.
+	 */
+	if (de->tx_wait_end_freq &&
+	    os_reltime_initialized(&de->retransmit_start) &&
+	    de->retransmit_wait_ms > 0) {
+		struct os_reltime diff;
+		unsigned int elapsed_ms;
+
+		os_reltime_sub(&now, &de->retransmit_start, &diff);
+		elapsed_ms = os_reltime_in_ms(&diff);
+		if (elapsed_ms >= de->retransmit_wait_ms) {
+			wpa_printf(MSG_DEBUG,
+				   "NAN: ROC elapsed (%u >= %u ms) but tx_wait_end_freq=%u still set - clearing proactively",
+				   elapsed_ms, de->retransmit_wait_ms,
+				   de->tx_wait_end_freq);
+			de->tx_wait_end_freq = 0;
+		}
+	}
+
 	for (i = 0; i < NAN_DE_MAX_SERVICE; i++) {
 		struct nan_de_service *srv = de->service[i];
 		int srv_next;
@@ -1091,6 +1752,50 @@ static void nan_de_timer(void *eloop_ctx, void *timeout_ctx)
 		    os_reltime_before(&srv->next_publish_state, &now))
 			nan_de_start_new_publish_state(de, srv, false);
 
+		/* Start the listen ROC before pauseState expiration while the
+		 * pause_state_end deadline is still valid. Re-arm at
+		 * max_listen intervals so the publisher stays on the peer's
+		 * channel.
+		 */
+		if (srv->type == NAN_DE_PUBLISH &&
+		    srv->publish.fsd &&
+		    os_reltime_initialized(&srv->pause_state_end) &&
+		    de->tx_wait_end_freq == 0 &&
+		    de->listen_freq == 0 && de->ext_listen_freq == 0) {
+			struct os_reltime diff;
+			int duration;
+			unsigned int listen_freq;
+
+			os_reltime_sub(&srv->pause_state_end, &now, &diff);
+			duration = os_reltime_in_ms(&diff);
+			if (duration < 0)
+				goto cont;
+
+			if (srv->listen_stopped) {
+				wpa_printf(MSG_DEBUG,
+					   "NAN: Publisher listen stopped temporarily - do not start driver listen operation");
+				goto cont;
+			}
+
+			if ((unsigned int) duration > de->max_listen)
+				duration = de->max_listen;
+			/* Listen on peer frequency.
+			 * Keep follow-up on discovery frequency.
+			 */
+			listen_freq = srv->pause_peer_freq ?
+				srv->pause_peer_freq : srv->freq;
+			if (de->cb.listen(de->cb.ctx, listen_freq, duration,
+					  srv->forced_addr_set ?
+					  srv->forced_addr : NULL) == 0) {
+				wpa_printf(MSG_DEBUG,
+					   "NAN: Publisher in pauseState - started listen on %u MHz",
+					   listen_freq);
+				de->listen_freq = listen_freq;
+				return;
+			}
+		}
+
+	cont:
 		if (srv->type == NAN_DE_PUBLISH &&
 		    os_reltime_initialized(&srv->pause_state_end) &&
 		    (os_reltime_before(&srv->pause_state_end, &now)))
@@ -1099,36 +1804,6 @@ static void nan_de_timer(void *eloop_ctx, void *timeout_ctx)
 		srv_next = nan_de_srv_time_to_next(de, srv, &now);
 		if (srv_next >= 0 && (next == -1 || srv_next < next))
 			next = srv_next;
-
-		if (srv->type == NAN_DE_PUBLISH &&
-		    srv->publish.fsd &&
-		    os_reltime_initialized(&srv->pause_state_end) &&
-		    de->tx_wait_end_freq == 0 &&
-		    de->listen_freq == 0 && de->ext_listen_freq == 0) {
-			struct os_reltime diff;
-			int duration;
-
-			os_reltime_sub(&srv->pause_state_end, &now, &diff);
-			duration = os_reltime_in_ms(&diff);
-			if (duration < 0)
-				continue;
-			if (srv->listen_stopped) {
-				wpa_printf(MSG_DEBUG,
-					   "NAN: Publisher listen stopped temporarily - do not start driver listen operation");
-				continue;
-			}
-			if ((unsigned int) duration > de->max_listen)
-				duration = de->max_listen;
-			if (de->cb.listen(de->cb.ctx, srv->freq, duration,
-					  srv->forced_addr_set ?
-					  srv->forced_addr : NULL) == 0) {
-				wpa_printf(MSG_DEBUG,
-					   "NAN: Publisher in pauseState - started listen on %u MHz",
-					   srv->freq);
-				de->listen_freq = srv->freq;
-				return;
-			}
-		}
 
 		if (srv_next == 0 && !started && !de->offload &&
 		    de->listen_freq == 0 && de->ext_listen_freq == 0 &&
@@ -1184,7 +1859,10 @@ static void nan_de_run_timer(struct nan_de *de)
 
 void nan_de_deinit(struct nan_de *de)
 {
+	if (!de)
+		return;
 	eloop_cancel_timeout(nan_de_timer, de, NULL);
+	nan_de_clear_retransmit(de);
 	nan_de_flush(de);
 	os_free(de);
 }
@@ -1237,11 +1915,15 @@ void nan_de_tx_wait_ended(struct nan_de *de)
 	nan_de_flush_tracked_tx(de, NAN_DE_FLUSH_TRACKED_TX_WAIT_EXPIRED);
 
 	de->tx_wait_end_freq = 0;
+
+	/* Cancel any pending USD retransmit - ROC is over */
+	nan_de_clear_retransmit(de);
+
 	nan_de_run_timer(de);
 }
 
 
-static const u8 *
+const u8 *
 nan_de_get_attr(const u8 *buf, size_t len, enum nan_attr_id id,
 		unsigned int skip)
 {
@@ -1459,6 +2141,184 @@ static unsigned int nan_de_parse_scia(const u8 *buf, size_t len, u8 instance_id,
 }
 
 
+void nan_pairing_parse_setup_info(const u8 *info, size_t info_len,
+				  char **locale, char **vendor_name,
+				  char **model_name, char **pairing_name)
+{
+	const u8 *pos, *end;
+
+	*locale = NULL;
+	*vendor_name = NULL;
+	*model_name = NULL;
+	*pairing_name = NULL;
+
+	if (!info || info_len == 0)
+		return;
+
+	wpa_printf(MSG_DEBUG, "NAN: Parsing Pairing Setup Info len=%zu",
+		   info_len);
+
+	pos = info;
+	end = info + info_len;
+
+	while (pos < end) {
+		u8 item_len;
+		const u8 *item_data, *eq;
+		size_t key_len, val_len, i;
+
+		item_len = *pos++;
+		if (item_len == 0 || item_len > end - pos) {
+			wpa_printf(MSG_DEBUG,
+				   "NAN: Invalid TXT record item length %u",
+				   item_len);
+			break;
+		}
+
+		item_data = pos;
+		pos += item_len;
+
+		eq = NULL;
+		for (i = 0; i < item_len; i++) {
+			if (item_data[i] == '=') {
+				eq = &item_data[i];
+				break;
+			}
+		}
+
+		if (!eq)
+			continue;
+
+		key_len = eq - item_data;
+		val_len = item_len - key_len - 1;
+
+		if (key_len == 6 &&
+		    os_memcmp(item_data, "locale", 6) == 0) {
+			if (*locale) {
+				wpa_printf(MSG_DEBUG,
+					   "NAN: Duplicated locale key");
+				break;
+			}
+			*locale = os_malloc(val_len + 1);
+			if (*locale) {
+				os_memcpy(*locale, eq + 1, val_len);
+				(*locale)[val_len] = '\0';
+				wpa_printf(MSG_DEBUG, "NAN: Parsed locale=%s",
+					   *locale);
+			}
+		} else if (key_len == 10 &&
+			   os_memcmp(item_data, "vendorName", 10) == 0) {
+			if (*vendor_name) {
+				wpa_printf(MSG_DEBUG,
+					   "NAN: Duplicated vendorName key");
+				break;
+			}
+			*vendor_name = os_malloc(val_len + 1);
+			if (*vendor_name) {
+				os_memcpy(*vendor_name, eq + 1, val_len);
+				(*vendor_name)[val_len] = '\0';
+				wpa_printf(MSG_DEBUG,
+					   "NAN: Parsed vendorName=%s",
+					   *vendor_name);
+			}
+		} else if (key_len == 9 &&
+			   os_memcmp(item_data, "modelName", 9) == 0) {
+			if (*model_name) {
+				wpa_printf(MSG_DEBUG,
+					   "NAN: Duplicated modelName key");
+				break;
+			}
+			*model_name = os_malloc(val_len + 1);
+			if (*model_name) {
+				os_memcpy(*model_name, eq + 1, val_len);
+				(*model_name)[val_len] = '\0';
+				wpa_printf(MSG_DEBUG,
+					   "NAN: Parsed modelName=%s",
+					   *model_name);
+			}
+		} else if (key_len == 11 &&
+			   os_memcmp(item_data, "pairingName", 11) == 0) {
+			if (*pairing_name) {
+				wpa_printf(MSG_DEBUG,
+					   "NAN: Duplicated pairingName key");
+				break;
+			}
+			*pairing_name = os_malloc(val_len + 1);
+			if (*pairing_name) {
+				os_memcpy(*pairing_name, eq + 1, val_len);
+				(*pairing_name)[val_len] = '\0';
+				wpa_printf(MSG_DEBUG,
+					   "NAN: Parsed pairingName=%s",
+					   *pairing_name);
+			}
+		} else {
+			wpa_hexdump_ascii(MSG_DEBUG,
+					  "NAN: Ignore unknown TXT record",
+					  item_data, key_len);
+		}
+	}
+}
+
+
+static void nan_de_parse_pbea(const u8 *buf, size_t len,
+			      char **locale, char **vendor_name,
+			      char **model_name, char **pairing_name)
+{
+	const u8 *pbea, *end;
+	u16 pbea_len, pairing_setup_info_len;
+	u8 control;
+
+	*locale = NULL;
+	*vendor_name = NULL;
+	*model_name = NULL;
+	*pairing_name = NULL;
+
+	pbea = nan_de_get_attr(buf, len, NAN_ATTR_PBEA, 0);
+	if (!pbea)
+		return;
+
+	pbea++;
+	pbea_len = WPA_GET_LE16(pbea);
+	pbea += 2;
+	if (pbea_len < 1)
+		return;
+
+	end = pbea + pbea_len;
+	control = *pbea++;
+
+	wpa_printf(MSG_DEBUG, "NAN: Parsing PBEA (control=0x%02x, len=%u)",
+		   control, pbea_len);
+
+	if (control & BIT(0)) {
+		if (end - pbea < 2) {
+			wpa_printf(MSG_DEBUG,
+				   "NAN: Truncated PBEA ext PBM field");
+			return;
+		}
+		pbea += 2;
+	}
+
+	if (control & BIT(1)) {
+		if (end - pbea < 2) {
+			wpa_printf(MSG_DEBUG,
+				   "NAN: Truncated Length of Pairing Setup Info field");
+			return;
+		}
+
+		pairing_setup_info_len = WPA_GET_LE16(pbea);
+		pbea += 2;
+		if (pairing_setup_info_len > end - pbea) {
+			wpa_printf(MSG_DEBUG,
+				   "NAN: Truncated Pairing Setup Info field");
+			return;
+		}
+
+		nan_pairing_parse_setup_info(pbea, pairing_setup_info_len,
+					     locale, vendor_name, model_name,
+					     pairing_name);
+	}
+}
+
+
 static void nan_de_process_elem_container(struct nan_de *de, const u8 *buf,
 					  size_t len, const u8 *peer_addr,
 					  unsigned int freq, bool p2p, bool pr)
@@ -1491,28 +2351,37 @@ static void nan_de_process_elem_container(struct nan_de *de, const u8 *buf,
 
 
 static void nan_de_parse_dcea(const u8 *buf, size_t len, bool *pairing_setup,
-			      bool *npk_nik_caching)
+			      bool *npk_nik_caching, u16 *peer_max_ssi_len)
 {
 	const u8 *dcea;
 	u16 dcea_len;
 
 	*pairing_setup = false;
 	*npk_nik_caching = false;
+	*peer_max_ssi_len = 0;
 
 	dcea = nan_de_get_attr(buf, len, NAN_ATTR_DCEA, 0);
 	if (!dcea)
 		return;
 
 	dcea_len = WPA_GET_LE16(dcea + 1);
-	if (dcea_len < 2) {
+	if (dcea_len < NAN_DEV_CAPA_EXT_MIN_LEN) {
 		wpa_printf(MSG_DEBUG, "NAN: DCEA length=%u too short",
 			   dcea_len);
 		return;
 	}
 
-	*pairing_setup =  !!(dcea[4] & NAN_DEV_CAPA_EXT_INFO_1_PAIRING_SETUP);
-	*npk_nik_caching = !!(dcea[4] &
+	/* Skip the attribute ID and length */
+	dcea += NAN_ATTR_HDR_LEN;
+
+	*pairing_setup =  !!(dcea[1] & NAN_DEV_CAPA_EXT_INFO_1_PAIRING_SETUP);
+	*npk_nik_caching = !!(dcea[1] &
 			      NAN_DEV_CAPA_EXT_INFO_1_NPK_NIK_CACHING);
+
+	/* Wi-Fi Aware R5: Capability Info bits b22-b37 specify max SSI length
+	 */
+	if (dcea_len >= NAN_DEV_CAPA_EXT_R5_LEN)
+		*peer_max_ssi_len = NAN_DEV_CAPA_EXT_GET_MAX_SSI_LEN(dcea);
 }
 
 
@@ -1648,7 +2517,8 @@ static bool nan_de_rx_publish(struct nan_de *de, struct nan_de_service *srv,
 			      enum nan_service_protocol_type srv_proto_type,
 			      const u8 *ssi, size_t ssi_len,
 			      bool range_limit, int rssi,
-			      const u8 *buf, size_t buf_len)
+			      const u8 *buf, size_t buf_len,
+			      const u8 *orig_addr)
 {
 	struct nan_discovery_result res;
 
@@ -1694,7 +2564,7 @@ static bool nan_de_rx_publish(struct nan_de *de, struct nan_de_service *srv,
 		 * Service Specific Info field if it received a matching
 		 * unsolicited Publish message. */
 		nan_de_transmit(de, srv->id, NULL, NULL, peer_addr,
-				instance_id, NULL, NULL);
+				instance_id, NULL, NULL, 0);
 	}
 
 send_event:
@@ -1712,11 +2582,13 @@ send_event:
 
 		/*
 		 * Parse Device Capability Extension attribute for pairing
-		 * setup and NPK/NIK caching support
+		 * setup and NPK/NIK caching support and the maximum Service
+		 * Specific Info length
 		 */
 		nan_de_parse_dcea(buf, buf_len,
 				  &res.pairing_setup_supp,
-				  &res.npk_nik_caching_supp);
+				  &res.npk_nik_caching_supp,
+				  &res.peer_max_ssi_len);
 
 		/* Get the bootstrapping methods */
 		res.pbm = nan_de_get_advertise_pbm(buf, buf_len);
@@ -1736,9 +2608,29 @@ send_event:
 	res.n_cipher_suites = cipher_suite_count;
 	res.pmkid_list = pmkid_count > 0 ? pmkid_list : NULL;
 	res.pmkid_count = pmkid_count;
+	res.orig_addr = orig_addr;
 
-	if (de->cb.discovery_result)
+	if (de->cb.discovery_result) {
+		char *locale = NULL, *vendor_name = NULL;
+		char *model_name = NULL, *pairing_name = NULL;
+
+		if (buf && buf_len > 0)
+			nan_de_parse_pbea(buf, buf_len, &locale,
+					  &vendor_name, &model_name,
+					  &pairing_name);
+
+		res.psi_locale = locale;
+		res.psi_vendor_name = vendor_name;
+		res.psi_model_name = model_name;
+		res.psi_pairing_name = pairing_name;
+
 		de->cb.discovery_result(de->cb.ctx, &res);
+
+		os_free(locale);
+		os_free(vendor_name);
+		os_free(model_name);
+		os_free(pairing_name);
+	}
 
 	return true;
 }
@@ -1751,7 +2643,8 @@ static bool nan_de_rx_subscribe(struct nan_de *de, struct nan_de_service *srv,
 				size_t matching_filter_len,
 				enum nan_service_protocol_type srv_proto_type,
 				const u8 *ssi, size_t ssi_len,
-				bool range_limit, int rssi)
+				bool range_limit, int rssi,
+				unsigned int freq)
 {
 	const u8 *network_id;
 
@@ -1801,10 +2694,10 @@ static bool nan_de_rx_subscribe(struct nan_de *de, struct nan_de_service *srv,
 	nan_de_tx_sdf(de, srv, 100, NAN_SRV_CTRL_PUBLISH,
 		      srv->publish.solicited_multicast ?
 		      network_id : peer_addr, a3, instance_id, srv->ssi, NULL,
-		      NULL);
+		      NULL, 0);
 
 	if (!srv->is_p2p && !srv->sync)
-		nan_de_pause_state(srv, peer_addr, instance_id);
+		nan_de_pause_state(de, srv, peer_addr, instance_id, freq);
 
 offload:
 	if (!srv->publish.disable_events && de->cb.replied)
@@ -1818,23 +2711,36 @@ offload:
 static bool nan_de_rx_follow_up(struct nan_de *de, struct nan_de_service *srv,
 				const u8 *peer_addr, const u8 *a3,
 				u8 instance_id, const u8 *ssi, size_t ssi_len,
-				const u8 *buf, size_t len)
+				const u8 *buf, size_t len,
+				unsigned int freq)
 {
 	/* Follow-up function processing of a receive Follow-up message for a
 	 * Subscribe or Publish instance */
+
+	/* No processing for when it is a proxied publish for another NMI */
+	if (srv->type == NAN_DE_PUBLISH && srv->publish.orig_id)
+		return false;
 
 	if (srv->type == NAN_DE_PUBLISH &&
 	    os_reltime_initialized(&srv->pause_state_end) &&
 	    (!ether_addr_equal(peer_addr, srv->sel_peer_addr) ||
 	     instance_id != srv->sel_peer_id ||
 	     !ssi)) {
+		/* Bootstrap comeback responses carry NPBA but no SSI;
+		 * allow them through so the comeback can be processed,
+		 * and drop everything else.
+		 */
+		if (!nan_de_get_attr(buf, len, NAN_ATTR_NPBA, 0)) {
+			wpa_printf(MSG_DEBUG,
+				   "NAN: In pauseState - ignore Follow-up message from another peer or without ssi");
+			return false;
+		}
 		wpa_printf(MSG_DEBUG,
-			   "NAN: In pauseState - ignore Follow-up message from another subscriber or without ssi");
-		return false;
+			   "NAN: In pauseState - allow bootstrap Follow-up (NPBA present)");
 	}
 
 	if (srv->type == NAN_DE_PUBLISH && !ssi && !srv->sync)
-		nan_de_pause_state(srv, peer_addr, instance_id);
+		nan_de_pause_state(de, srv, peer_addr, instance_id, freq);
 
 	os_memcpy(srv->a3, a3, ETH_ALEN);
 	srv->a3_set = true;
@@ -1905,9 +2811,348 @@ static bool nan_srf_match(struct nan_de *de, const u8 *srf, size_t srf_len)
 }
 
 
+static bool nan_compute_tag_from_nik(struct nan_de *de, const u8 *peer_addr,
+				     const u8 *nonce,
+				     const u8 *nik, u8 *out_tag)
+{
+	struct wpabuf *buf;
+
+	/* Compute 64-bit tag: SipHash-2-4(NIK, peer_addr || nonce) */
+	if (!nonce || !nik || !out_tag)
+		return false;
+
+	buf = nan_crypto_derive_irsa_tag(nik, NAN_NIK_LEN, peer_addr, nonce);
+	if (!buf)
+		return false;
+	if (wpabuf_len(buf) != NAN_NIRA_TAG_LEN) {
+		wpabuf_free(buf);
+		return false;
+	}
+
+	os_memcpy(out_tag, wpabuf_head(buf), NAN_NIRA_TAG_LEN);
+	wpabuf_free(buf);
+	return true;
+}
+
+
+static bool nan_compute_rsid_from_nik_service(const u8 *nik,
+					      const u8 *service_id,
+					      const u8 *tag,
+					      u8 out_rsid[NAN_RSID_LEN])
+{
+	u8 data[NAN_SERVICE_ID_LEN + NAN_NIRA_TAG_LEN];
+	u8 hash[8]; /* SipHash returns 64 bits */
+
+	/* Compute 48-bit RSID using SipHash-2-4 combining NIK and service_id */
+	if (!nik || !service_id || !out_rsid)
+		return false;
+
+	os_memcpy(data, service_id, NAN_SERVICE_ID_LEN);
+	os_memcpy(data + NAN_SERVICE_ID_LEN, tag, NAN_NIRA_TAG_LEN);
+	if (siphash_2_4(nik, data, sizeof(data), hash) == 0) {
+		os_memcpy(out_rsid, hash, NAN_RSID_LEN);
+		return true;
+	}
+	return false;
+}
+
+
+static u8 nan_nik_type_for_tag(u8 tag_type)
+{
+	if (tag_type == NAN_TAG_TYPE_SN)
+		return NAN_NIK_TYPE_PEER;
+	if (tag_type == NAN_TAG_TYPE_DN)
+		return NAN_NIK_TYPE_SELF;
+	if (tag_type == NAN_TAG_TYPE_PN)
+		return NAN_NIK_TYPE_PEER;
+	return NAN_NIK_TYPE_GROUP;
+}
+
+
+static bool nan_iterate_nik_list_and_match(struct nan_de *de,
+					   struct dl_list *list,
+					   const u8 *peer_addr,
+					   const u8 *nonce,
+					   const u8 *recv_tag,
+					   const u8 *target_rsid,
+					   const u8 **matched_service_id)
+{
+	struct nan_nik_entry *entry;
+
+	dl_list_for_each(entry, list, struct nan_nik_entry, list) {
+		u8 comp_tag[NAN_NIRA_TAG_LEN] = { 0 };
+		u8 comp_rsid[NAN_RSID_LEN] = { 0 };
+		unsigned int i;
+
+		if (!nan_compute_tag_from_nik(de, peer_addr, nonce, entry->nik,
+					      comp_tag))
+			continue;
+
+		if (os_memcmp(comp_tag, recv_tag, NAN_NIRA_TAG_LEN) != 0)
+			continue;
+
+		for (i = 0; i < NAN_DE_MAX_SERVICE; i++) {
+			struct nan_de_service *srv = de->service[i];
+			struct nan_assoc_nik_entry *assoc;
+
+			if (!srv)
+				continue;
+
+			if (!nan_compute_rsid_from_nik_service(entry->nik,
+							       srv->service_id,
+							       recv_tag,
+							       comp_rsid))
+				continue;
+
+			if (os_memcmp(comp_rsid, target_rsid,
+				      NAN_RSID_LEN) != 0)
+				continue;
+
+			*matched_service_id = srv->service_id;
+			os_memcpy(de->matched_nik, entry->nik, NAN_NIK_LEN);
+			de->matched_nik_set = true;
+
+			/*
+			 * Copy associated NIKs from the matched entry. These
+			 * are used on TX to build SN tags for PEER (SN tag
+			 * received) and GROUP (GN tag received) cases.
+			 */
+			de->matched_assoc_nik_count = 0;
+			dl_list_for_each(assoc, &entry->associated_nik,
+					 struct nan_assoc_nik_entry, list) {
+				size_t idx;
+				u8 (*niks)[NAN_NIK_LEN] =
+					de->matched_assoc_niks;
+
+				if (de->matched_assoc_nik_count >=
+				    NAN_DE_MAX_ASSOC_NIKS)
+					break;
+
+				idx = de->matched_assoc_nik_count;
+
+				os_memcpy(niks[idx], assoc->nik, NAN_NIK_LEN);
+				de->matched_assoc_nik_count++;
+			}
+
+			return true;
+		}
+	}
+
+	return false;
+}
+
+
+/*
+ * A PNTag is generated by a paired peer with the PIK established with it, and
+ * is resolved by trying the PIKs of all paired peers (Wi-Fi Aware R5
+ * Table 25). The same PIK derives the Randomized Service ID of the service.
+ */
+static bool nan_resolve_pntag_and_match_service(struct nan_de *de,
+						const u8 *peer_addr,
+						const u8 *nonce,
+						const u8 *recv_tag,
+						const u8 *target_rsid,
+						const u8 **matched_service_id)
+{
+	u8 pik[NAN_PIK_LEN];
+	unsigned int i;
+	bool matched = false;
+
+	if (!de->cb.resolve_pntag ||
+	    !de->cb.resolve_pntag(de->cb.ctx, peer_addr, nonce, recv_tag, pik))
+		return false;
+
+	for (i = 0; i < NAN_DE_MAX_SERVICE && !matched; i++) {
+		struct nan_de_service *srv = de->service[i];
+		u8 comp_rsid[NAN_RSID_LEN];
+
+		if (!srv ||
+		    !nan_compute_rsid_from_nik_service(pik, srv->service_id,
+						       recv_tag, comp_rsid) ||
+		    os_memcmp(comp_rsid, target_rsid, NAN_RSID_LEN) != 0)
+			continue;
+
+		*matched_service_id = srv->service_id;
+		matched = true;
+	}
+
+	forced_memzero(pik, sizeof(pik));
+	return matched;
+}
+
+
+static bool nan_resolve_tag_and_match_service(struct nan_de *de,
+					      const u8 *peer_addr,
+					      u8 tag_type,
+					      const u8 *nonce,
+					      const u8 *recv_tag,
+					      const u8 *target_rsid,
+					      const u8 **matched_service_id)
+{
+	struct dl_list *list;
+
+	if (tag_type == NAN_TAG_TYPE_PN)
+		return nan_resolve_pntag_and_match_service(de, peer_addr, nonce,
+							  recv_tag, target_rsid,
+							  matched_service_id);
+
+	if (!de->cb.get_nik_list)
+		return false;
+
+	list = de->cb.get_nik_list(de->cb.ctx,
+				   nan_nik_type_for_tag(tag_type));
+	if (!list)
+		return false;
+
+	return nan_iterate_nik_list_and_match(de, list, peer_addr,
+					      nonce, recv_tag,
+					      target_rsid,
+					      matched_service_id);
+}
+
+
+static const u8 * nan_de_find_matching_rsia(const u8 *buf, size_t len,
+					   u8 instance_id)
+{
+	unsigned int skip;
+
+	for (skip = 0; ; skip++) {
+		const u8 *rsia;
+		u16 rsia_attr_len;
+		u8 rsia_req_inst_id;
+
+		rsia = nan_de_get_attr(buf, len, NAN_ATTR_RSIA, skip);
+		if (!rsia)
+			break;
+
+		rsia_attr_len = WPA_GET_LE16(rsia + 1);
+		if (rsia_attr_len < 1) {
+			wpa_printf(MSG_DEBUG, "NAN: RSIA too short (len=%u)",
+				   rsia_attr_len);
+			continue;
+		}
+
+		rsia_req_inst_id = rsia[NAN_ATTR_HDR_LEN];
+		if (rsia_req_inst_id == instance_id) {
+			wpa_printf(MSG_DEBUG,
+				   "NAN: Found matching RSIA for instance_id=%u",
+				   instance_id);
+			return rsia;
+		}
+	}
+
+	return NULL;
+}
+
+
+static bool nan_de_parse_irsa_rsia(const u8 *irsa, const u8 *rsia,
+				   const u8 **irsa_nonce,
+				   const u8 **irsa_tags, u16 *irsa_len,
+				   u8 *rsid_num, const u8 **rsid_list,
+				   u16 *rsia_len)
+{
+	const u8 *pos;
+	u16 attr_len;
+
+	/* Parse IRSA: [id][len][ver][nonce(8)][tag TLVs...] */
+	pos = irsa + 1;
+	attr_len = WPA_GET_LE16(pos);
+	pos += 2;
+	if (attr_len < 1 + NAN_NIRA_NONCE_LEN) {
+		wpa_printf(MSG_DEBUG, "NAN: IRSA too short (len=%u)", attr_len);
+		return false;
+	}
+	*irsa_len = attr_len;
+	*irsa_nonce = pos + 1; /* skip cipher version byte */
+	*irsa_tags = pos + 1 + NAN_NIRA_NONCE_LEN;
+
+	/* Parse RSIA: [id][len][req_inst_id][rsid_ctrl][rsid_num][rsid_list] */
+	pos = rsia + 1;
+	attr_len = WPA_GET_LE16(pos);
+	pos += 2;
+	if (attr_len < 3) {
+		wpa_printf(MSG_DEBUG, "NAN: RSIA body too short (len=%u)",
+			   attr_len);
+		return false;
+	}
+	*rsia_len = attr_len;
+	/* skip req_instance_id and rsid_ctrl */
+	pos += 2;
+	*rsid_num = *pos++;
+	if (*rsid_num && attr_len - 3 >= (*rsid_num) * NAN_RSID_LEN)
+		*rsid_list = pos;
+	else
+		*rsid_list = NULL;
+
+	return *irsa_len && *rsia_len && *rsid_list && *irsa_tags;
+}
+
+
+static bool nan_de_resolve_irsa_tags(struct nan_de *de,
+				     const u8 *peer_addr,
+				     const u8 *irsa_tags, u16 irsa_len,
+				     const u8 *irsa_nonce,
+				     const u8 *rsid_list, u8 rsid_num,
+				     const u8 **resolved_service_id)
+{
+	size_t tags_len;
+	const u8 *tag_pos = irsa_tags;
+	const u8 *tag_end;
+	size_t rsid_idx = 0;
+
+	if (irsa_len < 1 + NAN_NIRA_NONCE_LEN)
+		return false;
+	tags_len = irsa_len - (1 + NAN_NIRA_NONCE_LEN);
+	tag_end = irsa_tags + tags_len;
+
+	while (tag_end - tag_pos >= 2 && rsid_idx < rsid_num) {
+		u8 tag_type = tag_pos[0];
+		u8 tag_count = tag_pos[1];
+		size_t tlv_data_len = (size_t) tag_count * NAN_NIRA_TAG_LEN;
+		size_t i;
+
+		tag_pos += 2;
+
+		wpa_printf(MSG_DEBUG,
+			   "NAN: Processing tag TLV: type=%u, count=%u",
+			   tag_type, tag_count);
+
+		if ((size_t) (tag_end - tag_pos) < tlv_data_len) {
+			wpa_printf(MSG_DEBUG,
+				   "NAN: Tag TLV exceeds buffer (count=%u, remaining=%zu)",
+				   tag_count,
+				   (size_t) (tag_end - tag_pos));
+			break;
+		}
+
+		for (i = 0; i < tag_count && rsid_idx < rsid_num;
+		     i++, rsid_idx++) {
+			const u8 *tag_val = tag_pos + i * NAN_NIRA_TAG_LEN;
+			const u8 *rsid_val =
+				rsid_list + rsid_idx * NAN_RSID_LEN;
+			bool matched;
+
+			matched = nan_resolve_tag_and_match_service(
+				de, peer_addr, tag_type, irsa_nonce, tag_val,
+				rsid_val, resolved_service_id);
+			if (matched) {
+				de->matched_nik_type =
+					nan_nik_type_for_tag(tag_type);
+				return true;
+			}
+		}
+
+		tag_pos += tlv_data_len;
+	}
+
+	return false;
+}
+
+
 static bool nan_de_rx_sda(struct nan_de *de, const u8 *peer_addr, const u8 *a3,
 			  unsigned int freq, const u8 *buf, size_t len,
-			  const u8 *sda, size_t sda_len, int rssi)
+			  const u8 *sda, size_t sda_len, int rssi,
+			  const u8 *orig_addr)
 {
 	const u8 *service_id;
 	u8 instance_id, req_instance_id, ctrl;
@@ -1922,6 +3167,13 @@ static bool nan_de_rx_sda(struct nan_de *de, const u8 *peer_addr, const u8 *a3,
 	const u8 *matching_filter = NULL;
 	size_t matching_filter_len = 0;
 	bool ret = false;
+	bool rsid_resolved = false;
+	const u8 *resolved_service_id = NULL;
+
+	/* Reset matched context for new SDA processing */
+	de->matched_nik_set = false;
+	de->matched_nik_type = 0;
+	de->matched_assoc_nik_count = 0;
 
 	if (sda_len < NAN_SERVICE_ID_LEN + 1 + 1 + 1)
 		return false;
@@ -1944,6 +3196,31 @@ static bool nan_de_rx_sda(struct nan_de *de, const u8 *peer_addr, const u8 *a3,
 			   "NAN: Discard SDF with unknown Service Control Type %u",
 			   type);
 		return false;
+	}
+
+	/*
+	 * If Service ID randomization is enabled, attempt to resolve service
+	 * using IRSA/RSIA before performing service_id comparison.
+	 */
+	if (ctrl & NAN_SRV_CTRL_SERVICE_ID_RANDOMIZATION) {
+		const u8 *irsa = NULL, *rsia = NULL;
+		const u8 *irsa_nonce = NULL, *irsa_tags = NULL;
+		u16 irsa_len = 0, rsia_len = 0;
+		u8 rsid_num = 0;
+		const u8 *rsid_list = NULL;
+
+		rsia = nan_de_find_matching_rsia(buf, len, instance_id);
+		if (rsia)
+			irsa = nan_de_get_attr(buf, len, NAN_ATTR_IRSA, 0);
+
+		if (irsa && rsia &&
+		    nan_de_parse_irsa_rsia(irsa, rsia, &irsa_nonce,
+					   &irsa_tags, &irsa_len,
+					   &rsid_num, &rsid_list,
+					   &rsia_len))
+			rsid_resolved = nan_de_resolve_irsa_tags(
+				de, peer_addr, irsa_tags, irsa_len, irsa_nonce,
+				rsid_list, rsid_num, &resolved_service_id);
 	}
 
 	if (ctrl & NAN_SRV_CTRL_BINDING_BITMAP) {
@@ -2010,9 +3287,32 @@ static bool nan_de_rx_sda(struct nan_de *de, const u8 *peer_addr, const u8 *a3,
 
 		if (!srv)
 			continue;
-		if (os_memcmp(srv->service_id, service_id,
-			      NAN_SERVICE_ID_LEN) != 0)
+
+		if (rsid_resolved) {
+			if (os_memcmp(srv->service_id, resolved_service_id,
+				      NAN_SERVICE_ID_LEN) != 0)
+				continue;
+		} else {
+			if (os_memcmp(srv->service_id, service_id,
+				      NAN_SERVICE_ID_LEN) != 0)
+				continue;
+		}
+
+		/*
+		 * Synchronized services are bound to a single NAN cluster and
+		 * the SDF carries the Cluster ID in A3.
+		 */
+		if (srv->sync &&
+		    (!de->cluster_id_set || !a3 ||
+		     !ether_addr_equal(a3, de->cluster_id))) {
+			wpa_printf(MSG_DEBUG,
+				   "NAN: Skip sync service id %u - Cluster ID mismatch (RX A3 "
+				   MACSTR " local " MACSTR ")",
+				   srv->id, MAC2STR(a3 ? a3 : wildcard_bssid),
+				   MAC2STR(de->cluster_id));
 			continue;
+		}
+
 		if (type == NAN_SRV_CTRL_PUBLISH) {
 			if (srv->type == NAN_DE_PUBLISH)
 				continue;
@@ -2042,6 +3342,10 @@ static bool nan_de_rx_sda(struct nan_de *de, const u8 *peer_addr, const u8 *a3,
 						      srv->is_pr);
 		}
 
+		/* Ignore everything other than publish for proxied SDAs */
+		if (orig_addr && type != NAN_SRV_CTRL_PUBLISH)
+			break;
+
 		switch (type) {
 		case NAN_SRV_CTRL_PUBLISH:
 			ret |= nan_de_rx_publish(
@@ -2050,7 +3354,7 @@ static bool nan_de_rx_sda(struct nan_de *de, const u8 *peer_addr, const u8 *a3,
 				req_instance_id, sdea_control, srv_proto_type,
 				ssi, ssi_len,
 				ctrl & NAN_SRV_CTRL_DISCOVERY_RANGE_LIMITED,
-				rssi, buf, len);
+				rssi, buf, len, orig_addr);
 			break;
 		case NAN_SRV_CTRL_SUBSCRIBE:
 			ret |= nan_de_rx_subscribe(
@@ -2058,12 +3362,12 @@ static bool nan_de_rx_sda(struct nan_de *de, const u8 *peer_addr, const u8 *a3,
 				matching_filter, matching_filter_len,
 				srv_proto_type, ssi, ssi_len,
 				ctrl & NAN_SRV_CTRL_DISCOVERY_RANGE_LIMITED,
-				rssi);
+				rssi, freq);
 			break;
 		case NAN_SRV_CTRL_FOLLOW_UP:
 			ret |= nan_de_rx_follow_up(de, srv, peer_addr, a3,
 						   instance_id, ssi, ssi_len,
-						   buf, len);
+						   buf, len, freq);
 			break;
 		}
 	}
@@ -2073,7 +3377,8 @@ static bool nan_de_rx_sda(struct nan_de *de, const u8 *peer_addr, const u8 *a3,
 
 
 bool nan_de_rx_sdf(struct nan_de *de, const u8 *peer_addr, const u8 *a3,
-		   unsigned int freq, const u8 *buf, size_t len, int rssi)
+		   unsigned int freq, const u8 *buf, size_t len, int rssi,
+		   const u8 *orig_addr)
 {
 	const u8 *sda;
 	u16 sda_len;
@@ -2098,10 +3403,161 @@ bool nan_de_rx_sdf(struct nan_de *de, const u8 *peer_addr, const u8 *a3,
 		sda_len = WPA_GET_LE16(sda);
 		sda += 2;
 		ret |= nan_de_rx_sda(de, peer_addr, a3, freq, buf, len,
-				     sda, sda_len, rssi);
+				     sda, sda_len, rssi, orig_addr);
+
+		/* Only one SDA inside each Proxy Meta attribute */
+		if (orig_addr)
+			break;
 	}
 
 	return ret;
+}
+
+
+static bool nan_de_service_id_in_list(const u8 *list, size_t len,
+				      const u8 *service_id)
+{
+	size_t i;
+
+	if (!list || !len)
+		return false;
+
+	for (i = 0; i + NAN_SERVICE_ID_LEN <= len;
+	     i += NAN_SERVICE_ID_LEN) {
+		if (os_memcmp(&list[i], service_id, NAN_SERVICE_ID_LEN) == 0)
+			return true;
+	}
+
+	return false;
+}
+
+
+static void nan_de_beacon_tx_sdf(struct nan_de *de, struct nan_de_service *srv,
+				 const u8 *peer_addr)
+{
+	enum nan_service_control_type type;
+
+	if (srv->type == NAN_DE_PUBLISH)
+		type = NAN_SRV_CTRL_PUBLISH;
+	else
+		type = NAN_SRV_CTRL_SUBSCRIBE;
+
+	wpa_printf(MSG_DEBUG, "NAN: Beacon from " MACSTR " matches service %d",
+		   MAC2STR(peer_addr), srv->id);
+
+	nan_de_tx_sdf(de, srv, 0, type, peer_addr, de->cluster_id, 0, srv->ssi,
+		      NULL, NULL, 0);
+}
+
+
+static struct wpabuf * nan_de_defrag_beacon_nan_ie(const u8 *elems,
+						   size_t elems_len)
+{
+	const u8 *ie;
+	size_t len;
+
+	ie = get_vendor_ie(elems, elems_len, NAN_SDF_VENDOR_TYPE);
+	if (!ie)
+		return NULL;
+
+	len = ie[1];
+
+	/*
+	 * A NAN IE with a payload larger than 255 octets is carried in a Vendor
+	 * Specific element followed by Fragment elements.
+	 */
+	if (len == 255)
+		len = elems + elems_len - (ie + 2);
+
+	return ieee802_11_defrag(ie + 2, len, false);
+}
+
+
+/**
+ * nan_de_rx_beacon - Process a received beacon
+ * @de: Pointer to the NAN DE context
+ * @peer_addr: Transmitter address of the beacon
+ * @cluster_id: A3 of the beacon, i.e., the Cluster ID of the transmitter
+ * @elems: Elements of the beacon
+ * @elems_len: Length of @elems in octets
+ *
+ * Match the Service IDs advertised by the peer against the local services and
+ * transmit an SDF for each match, to allow service discovery during instant
+ * communication.
+ */
+void nan_de_rx_beacon(struct nan_de *de, const u8 *peer_addr,
+		      const u8 *cluster_id, const u8 *elems, size_t elems_len)
+{
+	struct wpabuf *attrs;
+	const u8 *pos, *end, *pub = NULL, *sub = NULL;
+	size_t pub_len = 0, sub_len = 0;
+	unsigned int i;
+
+	if (!de || de->offload || !de->cluster_id_set || !cluster_id ||
+	    !peer_addr)
+		return;
+
+	if (!ether_addr_equal(cluster_id, de->cluster_id)) {
+		wpa_printf(MSG_DEBUG, "NAN: Skip NAN beacon from " MACSTR
+			   " : not from own cluster " MACSTR,
+			   MAC2STR(peer_addr), MAC2STR(de->cluster_id));
+		return;
+	}
+
+	attrs = nan_de_defrag_beacon_nan_ie(elems, elems_len);
+	if (!attrs)
+		return;
+
+	/* Skip the OUI and OUI Type */
+	if (wpabuf_len(attrs) < 4)
+		goto out;
+
+	pos = wpabuf_head_u8(attrs) + 4;
+	end = wpabuf_head_u8(attrs) + wpabuf_len(attrs);
+
+	while (end - pos >= NAN_ATTR_HDR_LEN && !(sub && pub)) {
+		u8 id = pos[0];
+		u16 attr_len = WPA_GET_LE16(&pos[1]);
+
+		pos += NAN_ATTR_HDR_LEN;
+		if (attr_len > end - pos) {
+			wpa_printf(MSG_DEBUG,
+				   "NAN: Invalid NAN attribute in beacon");
+			break;
+		}
+
+		if (id == NAN_ATTR_NAN_ATTR_SERVICE_ID_LIST) {
+			pub = pos;
+			pub_len = attr_len;
+		} else if (id == NAN_ATTR_SUBSC_SERVICE_ID_LIST) {
+			sub = pos;
+			sub_len = attr_len;
+		}
+
+		pos += attr_len;
+	}
+
+	if (!pub && !sub)
+		goto out;
+
+	for (i = 0; i < NAN_DE_MAX_SERVICE; i++) {
+		struct nan_de_service *srv = de->service[i];
+
+		if (!srv || !srv->sync)
+			continue;
+
+		if (srv->type == NAN_DE_SUBSCRIBE &&
+		    nan_de_service_id_in_list(pub, pub_len,
+					      srv->service_id))
+			nan_de_beacon_tx_sdf(de, srv, peer_addr);
+		else if (srv->type == NAN_DE_PUBLISH &&
+			 nan_de_service_id_in_list(sub, sub_len,
+						   srv->service_id))
+			nan_de_beacon_tx_sdf(de, srv, peer_addr);
+	}
+
+out:
+	wpabuf_free(attrs);
 }
 
 
@@ -2154,16 +3610,98 @@ static int nan_de_derive_service_id(struct nan_de_service *srv)
 }
 
 
+static void nan_de_add_service_id_list(struct nan_de *de, struct wpabuf *attrs,
+				       enum nan_de_service_type type,
+				       enum nan_attr_id attr_id)
+{
+	unsigned int i, count = 0;
+
+	for (i = 0; i < NAN_DE_MAX_SERVICE && count < de->num_service; i++) {
+		struct nan_de_service *srv = de->service[i];
+
+		if (srv && srv->sync && srv->type == type)
+			count++;
+	}
+
+	if (!count)
+		return;
+
+	wpabuf_put_u8(attrs, attr_id);
+	wpabuf_put_le16(attrs, count * NAN_SERVICE_ID_LEN);
+
+	for (i = 0; i < NAN_DE_MAX_SERVICE; i++) {
+		struct nan_de_service *srv = de->service[i];
+
+		if (srv && srv->sync && srv->type == type)
+			wpabuf_put_data(attrs, srv->service_id,
+					NAN_SERVICE_ID_LEN);
+	}
+}
+
+
+/**
+ * nan_de_get_service_id_attrs - Get the Service ID List attributes
+ * @de: Pointer to the NAN DE context
+ * Returns: An allocated buffer holding a Service ID List attribute with the
+ *	Service IDs of the published services and a Subscribed Service ID List
+ *	attribute with the Service IDs of the subscribed services, or %NULL if
+ *	there are no active services. The caller is responsible for freeing the
+ *	buffer.
+ */
+struct wpabuf * nan_de_get_service_id_attrs(struct nan_de *de)
+{
+	struct wpabuf *attrs;
+
+	if (!de || !de->num_service)
+		return NULL;
+
+	attrs = wpabuf_alloc(2 * (1 + 2) +
+			     de->num_service * NAN_SERVICE_ID_LEN);
+	if (!attrs)
+		return NULL;
+
+	nan_de_add_service_id_list(de, attrs, NAN_DE_PUBLISH,
+				   NAN_ATTR_NAN_ATTR_SERVICE_ID_LIST);
+	nan_de_add_service_id_list(de, attrs, NAN_DE_SUBSCRIBE,
+				   NAN_ATTR_SUBSC_SERVICE_ID_LIST);
+
+	return attrs;
+}
+
+
 const u8 * nan_de_get_service_id(struct nan_de *de, int id)
 {
 	struct nan_de_service *srv;
 
-	if (id < 1 || id > NAN_DE_MAX_SERVICE)
-		return NULL;
-	srv = de->service[id - 1];
+	srv = nan_de_get_service(de, id);
 	if (!srv)
 		return NULL;
 	return srv->service_id;
+}
+
+
+static int nan_de_set_cs_list(struct nan_de_service *srv,
+			      const int *cs_list)
+{
+	int i;
+
+	if (!cs_list)
+		return 0;
+
+	for (i = 0; cs_list[i] && i < NAN_CS_MAX; i++) {
+		if (cs_list[i] >= NAN_CS_MAX) {
+			wpa_printf(MSG_DEBUG,
+				   "NAN: Invalid cipher suite %d for service",
+				   cs_list[i]);
+			return -1;
+		}
+	}
+
+	srv->cipher_suites_list = int_array_dup(cs_list);
+	if (!srv->cipher_suites_list)
+		return -1;
+
+	return 0;
 }
 
 
@@ -2187,7 +3725,8 @@ int nan_de_publish(struct nan_de *de, const char *service_name,
 		return -1;
 	}
 
-	if (params->proximity_ranging && params->solicited && !elems) {
+	if (params->proximity_ranging && params->solicited && !elems &&
+	    !params->orig_id) {
 		wpa_printf(MSG_INFO,
 			   "NAN: Unable to fetch proximity ranging params");
 		return -1;
@@ -2212,6 +3751,7 @@ int nan_de_publish(struct nan_de *de, const char *service_name,
 	srv = os_zalloc(sizeof(*srv));
 	if (!srv)
 		return -1;
+	dl_list_init(&srv->pmkid_list);
 	srv->type = NAN_DE_PUBLISH;
 	srv->freq = srv->default_freq = params->freq;
 
@@ -2237,6 +3777,16 @@ int nan_de_publish(struct nan_de *de, const char *service_name,
 			goto fail;
 	}
 	srv->publish.freq_list = NULL;
+
+	if (params->pairing_setup_info && params->pairing_setup_info_len > 0) {
+		srv->publish.pairing_setup_info =
+			os_memdup(params->pairing_setup_info,
+				  params->pairing_setup_info_len);
+		if (!srv->publish.pairing_setup_info)
+			goto fail;
+		srv->publish.pairing_setup_info_len =
+			params->pairing_setup_info_len;
+	}
 
 	srv->srv_proto_type = srv_proto_type;
 	if (ssi) {
@@ -2273,6 +3823,7 @@ int nan_de_publish(struct nan_de *de, const char *service_name,
 	}
 
 	srv->sync = params->sync;
+	srv->discover_sync = params->discover_sync;
 
 	if (addr && params->forced_addr) {
 		os_memcpy(srv->forced_addr, addr, ETH_ALEN);
@@ -2283,27 +3834,9 @@ int nan_de_publish(struct nan_de *de, const char *service_name,
 
 	srv->security_capab = params->security_capab;
 
-	if (params->cipher_suites_list) {
-		int i = 0;
+	if (nan_de_set_cs_list(srv, params->cipher_suites_list) < 0)
+		goto fail;
 
-		while (params->cipher_suites_list[i] && i < NAN_CS_MAX) {
-			if (params->cipher_suites_list[i] >= NAN_CS_MAX) {
-				wpa_printf(MSG_DEBUG,
-					   "NAN: Invalid cipher suite %d in publish",
-					   params->cipher_suites_list[i]);
-				goto fail;
-			}
-
-			i++;
-		}
-
-		srv->cipher_suites_list =
-			int_array_dup(params->cipher_suites_list);
-		if (!srv->cipher_suites_list)
-			goto fail;
-	}
-
-	dl_list_init(&srv->pmkid_list);
 #ifdef CONFIG_NAN
 	if (nan_crypto_pmkid_list(&srv->pmkid_list, de->nmi, srv->service_id,
 				  srv->cipher_suites_list, params->nd_pmk) < 0)
@@ -2341,9 +3874,7 @@ void nan_de_cancel_publish(struct nan_de *de, int publish_id)
 
 	wpa_printf(MSG_DEBUG, "NAN: CancelPublish(publish_id=%d)", publish_id);
 
-	if (publish_id < 1 || publish_id > NAN_DE_MAX_SERVICE)
-		return;
-	srv = de->service[publish_id - 1];
+	srv = nan_de_get_service(de, publish_id);
 	if (!srv || srv->type != NAN_DE_PUBLISH)
 		return;
 	nan_de_del_srv(de, srv, NAN_DE_REASON_USER_REQUEST);
@@ -2357,9 +3888,7 @@ int nan_de_update_publish(struct nan_de *de, int publish_id,
 
 	wpa_printf(MSG_DEBUG, "NAN: UpdatePublish(publish_id=%d)", publish_id);
 
-	if (publish_id < 1 || publish_id > NAN_DE_MAX_SERVICE)
-		return -1;
-	srv = de->service[publish_id - 1];
+	srv = nan_de_get_service(de, publish_id);
 	if (!srv || srv->type != NAN_DE_PUBLISH)
 		return -1;
 
@@ -2384,9 +3913,7 @@ int nan_de_unpause_publish(struct nan_de *de, int publish_id,
 		   MACSTR ")",
 		   publish_id, peer_instance_id, MAC2STR(peer_addr));
 
-	if (publish_id < 1 || publish_id > NAN_DE_MAX_SERVICE)
-		return -1;
-	srv = de->service[publish_id - 1];
+	srv = nan_de_get_service(de, publish_id);
 	if (!srv || srv->type != NAN_DE_PUBLISH)
 		return -1;
 
@@ -2500,6 +4027,7 @@ int nan_de_subscribe(struct nan_de *de, const char *service_name,
 	srv = os_zalloc(sizeof(*srv));
 	if (!srv)
 		return -1;
+	dl_list_init(&srv->pmkid_list);
 	srv->type = NAN_DE_SUBSCRIBE;
 	srv->freq = params->freq;
 
@@ -2525,6 +4053,16 @@ int nan_de_subscribe(struct nan_de *de, const char *service_name,
 			goto fail;
 	}
 	srv->subscribe.freq_list = NULL;
+
+	if (params->pairing_setup_info && params->pairing_setup_info_len > 0) {
+		srv->subscribe.pairing_setup_info =
+			os_memdup(params->pairing_setup_info,
+				  params->pairing_setup_info_len);
+		if (!srv->subscribe.pairing_setup_info)
+			goto fail;
+		srv->subscribe.pairing_setup_info_len =
+			params->pairing_setup_info_len;
+	}
 
 	srv->srv_proto_type = srv_proto_type;
 	if (ssi) {
@@ -2592,6 +4130,9 @@ int nan_de_subscribe(struct nan_de *de, const char *service_name,
 			   " for subscribe service", MAC2STR(srv->forced_addr));
 	}
 
+	if (nan_de_set_cs_list(srv, params->cipher_suites_list) < 0)
+		goto fail;
+
 	dl_list_init(&srv->pmkid_list);
 
 	wpa_printf(MSG_DEBUG, "NAN: Assigned new subscribe handle %d for %s",
@@ -2600,6 +4141,7 @@ int nan_de_subscribe(struct nan_de *de, const char *service_name,
 	srv->is_p2p = p2p;
 	srv->is_pr = params->proximity_ranging && params->active;
 	srv->sync = params->sync;
+	srv->discover_sync = params->discover_sync;
 	srv->close_proximity = params->close_proximity;
 	srv->pbm = params->pbm;
 	srv->gtk_required = params->gtk_required;
@@ -2613,13 +4155,37 @@ fail:
 }
 
 
+int nan_de_get_pbea_info(struct nan_de *de, int handle, u16 *extended_pbm,
+			 const u8 **pairing_setup_info,
+			 u16 *pairing_setup_info_len)
+{
+	struct nan_de_service *srv;
+
+	srv = nan_de_get_service(de, handle);
+	if (!srv)
+		return -1;
+
+	if (srv->type == NAN_DE_PUBLISH) {
+		*extended_pbm = srv->publish.extended_pbm;
+		*pairing_setup_info = srv->publish.pairing_setup_info;
+		*pairing_setup_info_len = srv->publish.pairing_setup_info_len;
+	} else if (srv->type == NAN_DE_SUBSCRIBE) {
+		*extended_pbm = srv->subscribe.extended_pbm;
+		*pairing_setup_info = srv->subscribe.pairing_setup_info;
+		*pairing_setup_info_len = srv->subscribe.pairing_setup_info_len;
+	} else {
+		return -1;
+	}
+
+	return 0;
+}
+
+
 void nan_de_cancel_subscribe(struct nan_de *de, int subscribe_id)
 {
 	struct nan_de_service *srv;
 
-	if (subscribe_id < 1 || subscribe_id > NAN_DE_MAX_SERVICE)
-		return;
-	srv = de->service[subscribe_id - 1];
+	srv = nan_de_get_service(de, subscribe_id);
 	if (!srv || srv->type != NAN_DE_SUBSCRIBE)
 		return;
 	nan_de_del_srv(de, srv, NAN_DE_REASON_USER_REQUEST);
@@ -2629,22 +4195,26 @@ void nan_de_cancel_subscribe(struct nan_de *de, int subscribe_id)
 int nan_de_transmit(struct nan_de *de, int handle,
 		    const struct wpabuf *ssi, const struct wpabuf *elems,
 		    const u8 *peer_addr, u8 req_instance_id,
-		    const struct wpabuf *nan_attrs, u32 *cookie)
+		    const struct wpabuf *nan_attrs, u32 *cookie,
+		    unsigned int peer_freq)
 {
 	struct nan_de_service *srv;
 	const u8 *a3;
 	const u8 *network_id;
 
-	if (handle < 1 || handle > NAN_DE_MAX_SERVICE)
-		return -1;
-
-	srv = de->service[handle - 1];
+	srv = nan_de_get_service(de, handle);
 	if (!srv)
 		return -1;
 
 	if (srv->sync && !de->cluster_id_set) {
 		wpa_printf(MSG_DEBUG,
 			   "NAN: Cannot transmit Follow-up, cluster ID not set");
+		return -1;
+	}
+
+	if (srv->type == NAN_DE_PUBLISH && srv->publish.orig_id) {
+		wpa_printf(MSG_DEBUG,
+			   "NAN: Cannot transmit Follow-up for proxied services");
 		return -1;
 	}
 
@@ -2659,9 +4229,10 @@ int nan_de_transmit(struct nan_de *de, int handle,
 		a3 = srv->a3;
 	else
 		a3 = network_id;
+
 	nan_de_tx_sdf(de, srv, 100, NAN_SRV_CTRL_FOLLOW_UP,
 		      peer_addr, a3, req_instance_id, ssi, nan_attrs,
-		      cookie);
+		      cookie, peer_freq);
 
 	srv->listen_stopped = false;
 	return 0;
@@ -2672,10 +4243,7 @@ int nan_de_stop_listen(struct nan_de *de, int handle)
 {
 	struct nan_de_service *srv;
 
-	if (handle < 1 || handle > NAN_DE_MAX_SERVICE)
-		return -1;
-
-	srv = de->service[handle - 1];
+	srv = nan_de_get_service(de, handle);
 	if (!srv)
 		return -1;
 	srv->listen_stopped = true;
@@ -2724,10 +4292,159 @@ int nan_de_config(struct nan_de *de, struct nan_de_cfg *cfg)
 }
 
 
+static void nan_de_tx_merged_sdf(struct nan_de *de, bool sync,
+				 unsigned int freq, unsigned int wait_time,
+				 const u8 *dst, const u8 *bssid)
+{
+	struct wpabuf *buf;
+	size_t total_len = 0;
+	unsigned int i;
+	struct nan_de_service *services[NAN_DE_MAX_SERVICE];
+	unsigned int service_count = 0;
+	u8 irsa_nonce[NAN_NIRA_NONCE_LEN];
+	u8 *irsa_tag_tlv = NULL;
+	u16 irsa_tag_tlv_len = 0;
+	bool has_randomization = false;
+	bool has_zero_rsid = false;
+	int handle = -1;
+	int retry;
+
+	/* Collect all services that need to be transmitted */
+	for (i = 0; i < NAN_DE_MAX_SERVICE; i++) {
+		struct nan_de_service *srv = de->service[i];
+
+		if (!srv || srv->sync != sync)
+			continue;
+
+		if ((srv->type == NAN_DE_PUBLISH && srv->publish.unsolicited) ||
+		    (srv->type == NAN_DE_SUBSCRIBE && srv->subscribe.active)) {
+			services[service_count++] = srv;
+
+			if ((srv->type == NAN_DE_PUBLISH &&
+			     srv->publish.randomize_service_id) ||
+			    (srv->type == NAN_DE_SUBSCRIBE &&
+			     srv->subscribe.randomize_service_id)) {
+				has_randomization = true;
+			}
+		}
+	}
+
+	if (service_count == 0)
+		return;
+
+	wpa_printf(MSG_DEBUG, "NAN: Merging %u services into a single SDF",
+		   service_count);
+
+	/* Generate IRSA nonce and tag TLV, retrying if any RSID is all-zero */
+	if (has_randomization || de->cb.irsa_get_nonce_tag_tlv) {
+		for (retry = 0; retry < NAN_RSID_MAX_RETRIES; retry++) {
+			os_free(irsa_tag_tlv);
+			irsa_tag_tlv = NULL;
+			irsa_tag_tlv_len = 0;
+			has_zero_rsid = false;
+
+			/* A merged SDF carries one IRSA; select tags by the
+			 * role of the first service.
+			 */
+			nan_de_generate_irsa_and_calc_len(de, irsa_nonce,
+							  &irsa_tag_tlv,
+							  &irsa_tag_tlv_len,
+							  services[0]->type ==
+							  NAN_DE_PUBLISH);
+
+			/* Probe all services for all-zero RSIDs */
+			for (i = 0; i < service_count; i++) {
+				struct nan_de_service *srv = services[i];
+				enum nan_service_control_type type;
+
+				type = (srv->type == NAN_DE_PUBLISH) ?
+					NAN_SRV_CTRL_PUBLISH :
+					NAN_SRV_CTRL_SUBSCRIBE;
+
+				nan_de_sdf_attrs_put(NULL, de, srv, type, 0,
+						     srv->ssi, NULL,
+						     irsa_tag_tlv,
+						     irsa_tag_tlv_len,
+						     false, &has_zero_rsid);
+				if (has_zero_rsid)
+					break;
+			}
+
+			if (!has_zero_rsid)
+				break;
+
+			wpa_printf(MSG_DEBUG,
+				   "NAN: Retrying IRSA nonce generation (attempt %d) due to all-zero RSID",
+				   retry + 1);
+		}
+		if (has_zero_rsid)
+			wpa_printf(MSG_DEBUG,
+				   "NAN: Could not avoid all-zero RSID after %d attempts",
+				   NAN_RSID_MAX_RETRIES);
+
+		total_len += NAN_ATTR_HDR_LEN + 1 +
+			NAN_NIRA_NONCE_LEN + irsa_tag_tlv_len;
+	}
+
+	/* Calculate total length for all service attributes */
+	for (i = 0; i < service_count; i++) {
+		struct nan_de_service *srv = services[i];
+		enum nan_service_control_type type;
+
+		type = (srv->type == NAN_DE_PUBLISH) ? NAN_SRV_CTRL_PUBLISH :
+			NAN_SRV_CTRL_SUBSCRIBE;
+
+		total_len += nan_de_sdf_attrs_put(NULL, de, srv, type, 0,
+						  srv->ssi, NULL,
+						  irsa_tag_tlv,
+						  irsa_tag_tlv_len,
+						  false, NULL);
+	}
+
+	buf = nan_de_alloc_sdf(de, dst, total_len, NAN_SRV_CTRL_PUBLISH);
+	if (!buf) {
+		os_free(irsa_tag_tlv);
+		return;
+	}
+
+	/* Build all service attributes */
+	for (i = 0; i < service_count; i++) {
+		struct nan_de_service *srv = services[i];
+		enum nan_service_control_type type;
+
+		if (handle == -1)
+			handle = srv->id;
+
+		type = (srv->type == NAN_DE_PUBLISH) ? NAN_SRV_CTRL_PUBLISH :
+			NAN_SRV_CTRL_SUBSCRIBE;
+
+		nan_de_sdf_attrs_put(buf, de, srv, type, 0, srv->ssi, NULL,
+				     irsa_tag_tlv, irsa_tag_tlv_len, false,
+				     NULL);
+	}
+
+	/* Add IRSA if randomization is used or PKBST generated tags */
+	if (has_randomization || irsa_tag_tlv_len > 0) {
+		nan_de_irsa_attr_add(buf, irsa_nonce, irsa_tag_tlv,
+				     irsa_tag_tlv_len);
+		os_free(irsa_tag_tlv);
+	}
+
+	nan_de_tx(de, sync ? 0 : freq, sync ? 0 : wait_time, dst, de->nmi,
+		  bssid, buf, NULL, handle, false);
+	wpabuf_free(buf);
+
+	/* Update last_multicast time for all services */
+	for (i = 0; i < service_count; i++)
+		os_get_reltime(&services[i]->last_multicast);
+}
+
+
 void nan_de_dw_trigger(struct nan_de *de, int freq)
 {
 	int i;
 	struct os_reltime now;
+	bool has_services = false;
 
 	de->dw_freq = freq;
 
@@ -2751,15 +4468,22 @@ void nan_de_dw_trigger(struct nan_de *de, int freq)
 		if ((srv->type == NAN_DE_PUBLISH &&
 		     srv->publish.unsolicited) ||
 		    (srv->type == NAN_DE_SUBSCRIBE && srv->subscribe.active)) {
-			nan_de_tx_multicast(de, srv, 0);
+			has_services = true;
 		}
 	}
+
+	if (has_services)
+		nan_de_tx_merged_sdf(de, true, freq, 0, nan_network_id,
+				     de->cluster_id);
 }
 
 
 void nan_de_set_cluster_id(struct nan_de *de, const u8 *cluster_id)
 {
 	if (cluster_id) {
+		wpa_printf(MSG_DEBUG, "NAN: Set cluster ID " MACSTR,
+			   MAC2STR(cluster_id));
+
 		os_memcpy(de->cluster_id, cluster_id, ETH_ALEN);
 		de->cluster_id_set = true;
 	} else {
@@ -2773,10 +4497,7 @@ bool nan_de_is_valid_instance_id(struct nan_de *de, int handle,
 {
 	struct nan_de_service *srv;
 
-	if (handle < 1 || handle > NAN_DE_MAX_SERVICE)
-		return false;
-
-	srv = de->service[handle - 1];
+	srv = nan_de_get_service(de, handle);
 	if (!srv)
 		return false;
 
@@ -2794,10 +4515,7 @@ u16 nan_de_get_service_bootstrap_methods(struct nan_de *de, int handle)
 {
 	struct nan_de_service *srv;
 
-	if (handle < 1 || handle > NAN_DE_MAX_SERVICE)
-		return 0;
-
-	srv = de->service[handle - 1];
+	srv = nan_de_get_service(de, handle);
 	if (!srv)
 		return 0;
 
@@ -2805,14 +4523,23 @@ u16 nan_de_get_service_bootstrap_methods(struct nan_de *de, int handle)
 }
 
 
+const int * nan_de_get_cipher_suites_list(struct nan_de *de, int handle)
+{
+	struct nan_de_service *srv;
+
+	srv = nan_de_get_service(de, handle);
+	if (!srv)
+		return NULL;
+
+	return srv->cipher_suites_list;
+}
+
+
 bool nan_de_service_supports_csid(struct nan_de *de, int handle, int csid)
 {
 	struct nan_de_service *srv;
 
-	if (handle < 1 || handle > NAN_DE_MAX_SERVICE)
-		return false;
-
-	srv = de->service[handle - 1];
+	srv = nan_de_get_service(de, handle);
 	if (!srv)
 		return false;
 

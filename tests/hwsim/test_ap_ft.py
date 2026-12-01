@@ -1196,7 +1196,6 @@ def start_ft_sae(dev, apdev, wpa_ptk_rekey=None, sae_pwe=None,
     if key_mgmt.split(' ')[0] != key_mgmt and not sae_transition:
         raise Exception("Unexpected GET_CONFIG(key_mgmt): " + key_mgmt)
 
-    dev.request("SET sae_groups ")
     return hapd0, hapd1
 
 def test_ap_ft_sae(dev, apdev):
@@ -1492,7 +1491,6 @@ def test_ap_ft_sae_pw_id(dev, apdev):
     params['sae_password'] = 'secret|id=pwid'
     hapd = hostapd.add_ap(apdev[1], params)
 
-    dev[0].request("SET sae_groups ")
     run_roams(dev[0], apdev, hapd0, hapd, ssid, passphrase=None, sae=True,
               sae_password="secret", sae_password_id="pwid")
 
@@ -1512,7 +1510,6 @@ def test_ap_ft_sae_with_both_akms(dev, apdev):
     if key_mgmt.split(' ')[0] != "FT-SAE":
         raise Exception("Unexpected GET_CONFIG(key_mgmt): " + key_mgmt)
 
-    dev[0].request("SET sae_groups ")
     run_roams(dev[0], apdev, hapd0, hapd, ssid, passphrase, sae=True,
               sae_and_psk=True)
 
@@ -1532,7 +1529,6 @@ def test_ap_ft_sae_pmksa_caching(dev, apdev):
     if key_mgmt.split(' ')[0] != "FT-SAE":
         raise Exception("Unexpected GET_CONFIG(key_mgmt): " + key_mgmt)
 
-    dev[0].request("SET sae_groups ")
     run_roams(dev[0], apdev, hapd0, hapd, ssid, passphrase, sae=True,
               pmksa_caching=True)
 
@@ -1553,12 +1549,10 @@ def test_ap_ft_sae_pmksa_caching_pwe(dev, apdev):
         raise Exception("Unexpected GET_CONFIG(key_mgmt): " + key_mgmt)
 
     try:
-        dev[0].request("SET sae_groups ")
         dev[0].set("sae_pwe", "2")
         run_roams(dev[0], apdev, hapd0, hapd, ssid, passphrase, sae=True,
                   pmksa_caching=True)
     finally:
-        dev[0].set("sae_groups", "")
         dev[0].set("sae_pwe", "0")
 
 def test_ap_ft_sae_pmksa_caching_h2e(dev, apdev):
@@ -1591,12 +1585,10 @@ def run_ap_ft_sae_pmksa_caching_h2e(dev, apdev):
         raise Exception("Unexpected GET_CONFIG(key_mgmt): " + key_mgmt)
 
     try:
-        dev[0].request("SET sae_groups ")
         dev[0].set("sae_pwe", "1")
         run_roams(dev[0], apdev, hapd0, hapd, ssid, passphrase, sae=True,
                   pmksa_caching=True)
     finally:
-        dev[0].set("sae_groups", "")
         dev[0].set("sae_pwe", "0")
 
 def test_ap_ft_sae_ext_key_19(dev, apdev):
@@ -1606,7 +1598,6 @@ def test_ap_ft_sae_ext_key_19(dev, apdev):
     dev[0].set("sae_groups", "19")
     run_roams(dev[0], apdev, hapd0, hapd1, "test-ft", "12345678", sae=True,
               sae_ext_key=True)
-    dev[0].set("sae_groups", "")
 
 def run_ap_ft_sae_ext_key_gtk_rekey(dev, apdev, sae_group):
     """WPA2-FT-SAE-EXT-KEY AP with GTK Rekey"""
@@ -1635,7 +1626,6 @@ def test_ap_ft_sae_ext_key_20(dev, apdev):
     dev[0].set("sae_groups", "20")
     run_roams(dev[0], apdev, hapd0, hapd1, "test-ft", "12345678", sae=True,
               sae_ext_key=True)
-    dev[0].set("sae_groups", "")
 
 def test_ap_ft_sae_ext_key_21(dev, apdev):
     """WPA2-FT-SAE-EXT-KEY AP (group 21)"""
@@ -1644,7 +1634,6 @@ def test_ap_ft_sae_ext_key_21(dev, apdev):
     dev[0].set("sae_groups", "21")
     run_roams(dev[0], apdev, hapd0, hapd1, "test-ft", "12345678", sae=True,
               sae_ext_key=True)
-    dev[0].set("sae_groups", "")
 
 def test_ap_ft_sae_ext_key_19_over_ds(dev, apdev):
     """WPA2-FT-SAE-EXT-KEY AP over DS (group 19)"""
@@ -1653,7 +1642,6 @@ def test_ap_ft_sae_ext_key_19_over_ds(dev, apdev):
     dev[0].set("sae_groups", "19")
     run_roams(dev[0], apdev, hapd0, hapd1, "test-ft", "12345678", sae=True,
               sae_ext_key=True, over_ds=True)
-    dev[0].set("sae_groups", "")
 
 def test_ap_ft_sae_ext_key_20_over_ds(dev, apdev):
     """WPA2-FT-SAE-EXT-KEY AP over DS (group 20)"""
@@ -1662,7 +1650,6 @@ def test_ap_ft_sae_ext_key_20_over_ds(dev, apdev):
     dev[0].set("sae_groups", "20")
     run_roams(dev[0], apdev, hapd0, hapd1, "test-ft", "12345678", sae=True,
               sae_ext_key=True, over_ds=True)
-    dev[0].set("sae_groups", "")
 
 def test_ap_ft_sae_ext_key_21_over_ds(dev, apdev):
     """WPA2-FT-SAE-EXT-KEY AP over DS (group 21)"""
@@ -1671,7 +1658,6 @@ def test_ap_ft_sae_ext_key_21_over_ds(dev, apdev):
     dev[0].set("sae_groups", "21")
     run_roams(dev[0], apdev, hapd0, hapd1, "test-ft", "12345678", sae=True,
               sae_ext_key=True, over_ds=True)
-    dev[0].set("sae_groups", "")
 
 def generic_ap_ft_eap(dev, apdev, vlan=False, cui=False, over_ds=False,
                       discovery=False, roams=1, wpa_ptk_rekey=0,
@@ -3853,3 +3839,64 @@ def test_ap_ft_ssid_verified(dev, apdev):
     hapd0, hapd1 = start_ft(apdev)
     run_roams(dev[0], apdev, hapd0, hapd1, "test-ft", "12345678",
               check_ssid=True)
+
+def test_ap_ft_pmf_reassoc_resp_no_ack(dev, apdev):
+    """FT with PMF and the Reassociation Response frame reported unacknowledged"""
+    ssid = "test-ft"
+    passphrase = "12345678"
+    params = ft_params1(ssid=ssid, passphrase=passphrase)
+    params["ieee80211w"] = "2"
+    hapd0 = hostapd.add_ap(apdev[0], params)
+    params = ft_params2(ssid=ssid, passphrase=passphrase)
+    params["ieee80211w"] = "2"
+    hapd1 = hostapd.add_ap(apdev[1], params)
+
+    dev[0].connect(ssid, psk=passphrase, key_mgmt="FT-PSK", proto="WPA2",
+                   ieee80211w="2", scan_freq="2412", bssid=apdev[0]['bssid'])
+    dev[0].scan_for_bss(apdev[1]['bssid'], freq="2412")
+
+    # The STA receives the Reassociation Response frame, but its ACK is lost:
+    # the AP sees the TX status as not acknowledged.
+    hapd1.set("ext_mgmt_frame_handling", "1")
+    dev[0].request("ROAM " + apdev[1]['bssid'])
+    for stype in (11, 2):
+        for i in range(10):
+            req = hapd1.mgmt_rx()
+            if req is None:
+                raise Exception("MGMT RX wait timed out")
+            if req['subtype'] == stype:
+                break
+        else:
+            raise Exception("Frame subtype %d not received" % stype)
+        hapd1.request("MGMT_RX_PROCESS freq=2412 datarate=0 ssi_signal=-30 frame=" + binascii.hexlify(req['frame']).decode())
+        while True:
+            ev = hapd1.wait_event(["MGMT-TX-STATUS"], timeout=5)
+            if ev is None:
+                raise Exception("Management frame TX status not reported")
+            if "stype=%d" % (11 if stype == 11 else 3) in ev:
+                break
+        status = " ".join(ev.split(' ')[1:4])
+        if stype == 2:
+            status = status.replace("ok=1", "ok=0")
+        if "OK" not in hapd1.request("MGMT_TX_STATUS_PROCESS " + status):
+            raise Exception("MGMT_TX_STATUS_PROCESS failed")
+    dev[0].wait_connected()
+    hapd1.set("ext_mgmt_frame_handling", "0")
+
+    ev = dev[0].wait_event(["CTRL-EVENT-DISCONNECTED"], timeout=1)
+    if ev is not None:
+        raise Exception("STA disconnected: " + ev)
+
+    # Trigger Class 3 Data frame TX from STA to AP
+    dev[0].request("DATA_TEST_CONFIG 1")
+    addr1 = dev[0].get_addr()
+    addr2 = hapd1.get_addr()
+    dev[0].request("DATA_TEST_TX {} {} {}".format(addr2, addr1, 0))
+    dev[0].request("DATA_TEST_CONFIG 0")
+
+    # Wait for hostapd to complete association
+    hapd1.wait_sta()
+
+    hwsim_utils.test_connectivity(dev[0], hapd1)
+    if "[ASSOC]" not in hapd1.get_sta(dev[0].own_addr())['flags']:
+        raise Exception("STA not associated on the AP")

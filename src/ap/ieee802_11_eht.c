@@ -19,76 +19,6 @@
 #include "ieee802_11.h"
 
 
-static u16 ieee80211_eht_ppet_size(u16 ppe_thres_hdr, const u8 *phy_cap_info)
-{
-	u8 ru;
-	u16 sz = 0;
-
-	if ((phy_cap_info[EHT_PHYCAP_PPE_THRESHOLD_PRESENT_IDX] &
-	     EHT_PHYCAP_PPE_THRESHOLD_PRESENT) == 0)
-		return 0;
-
-	ru = (ppe_thres_hdr &
-	      EHT_PPE_THRES_RU_INDEX_MASK) >> EHT_PPE_THRES_RU_INDEX_SHIFT;
-	while (ru) {
-		if (ru & 0x1)
-			sz++;
-		ru >>= 1;
-	}
-
-	sz = sz * (1 + ((ppe_thres_hdr & EHT_PPE_THRES_NSS_MASK) >>
-			EHT_PPE_THRES_NSS_SHIFT));
-	sz = (sz * 6) + 9;
-	if (sz % 8)
-		sz += 8;
-	sz /= 8;
-
-	return sz;
-}
-
-
-static u8 ieee80211_eht_mcs_set_size(enum hostapd_hw_mode mode, u8 opclass,
-				     const u8 *he_phy_cap,
-				     const u8 *eht_phy_cap)
-{
-	u8 sz = EHT_PHYCAP_MCS_NSS_LEN_20MHZ_PLUS;
-	bool band24, band5, band6;
-	u8 cap_chwidth;
-
-	cap_chwidth = he_phy_cap[HE_PHYCAP_CHANNEL_WIDTH_SET_IDX];
-
-	band24 = mode == HOSTAPD_MODE_IEEE80211B ||
-		mode == HOSTAPD_MODE_IEEE80211G ||
-		mode == NUM_HOSTAPD_MODES;
-	band5 = mode == HOSTAPD_MODE_IEEE80211A ||
-		mode == NUM_HOSTAPD_MODES;
-	band6 = is_6ghz_op_class(opclass);
-
-	if (band24 &&
-	    (cap_chwidth & HE_PHYCAP_CHANNEL_WIDTH_SET_40MHZ_IN_2G) == 0)
-		return EHT_PHYCAP_MCS_NSS_LEN_20MHZ_ONLY;
-
-	if (band5 &&
-	    (cap_chwidth &
-	     (HE_PHYCAP_CHANNEL_WIDTH_SET_40MHZ_80MHZ_IN_5G |
-	      HE_PHYCAP_CHANNEL_WIDTH_SET_160MHZ_IN_5G |
-	      HE_PHYCAP_CHANNEL_WIDTH_SET_80PLUS80MHZ_IN_5G)) == 0)
-		return EHT_PHYCAP_MCS_NSS_LEN_20MHZ_ONLY;
-
-	if (band5 &&
-	    (cap_chwidth &
-	     (HE_PHYCAP_CHANNEL_WIDTH_SET_160MHZ_IN_5G |
-	      HE_PHYCAP_CHANNEL_WIDTH_SET_80PLUS80MHZ_IN_5G)))
-	    sz += EHT_PHYCAP_MCS_NSS_LEN_20MHZ_PLUS;
-
-	if (band6 &&
-	    (eht_phy_cap[EHT_PHYCAP_320MHZ_IN_6GHZ_SUPPORT_IDX] &
-	     EHT_PHYCAP_320MHZ_IN_6GHZ_SUPPORT_MASK))
-		sz += EHT_PHYCAP_MCS_NSS_LEN_20MHZ_PLUS;
-
-	return sz;
-}
-
 
 size_t hostapd_eid_eht_capab_len(struct hostapd_data *hapd,
 				 enum ieee80211_op_mode opmode)
@@ -572,6 +502,14 @@ u8 * hostapd_eid_eht_basic_ml_common(struct hostapd_data *hapd,
 			sta_info_len++;
 
 		total_len = sta_info_len + link->resp_sta_profile_len;
+
+		if (wpabuf_tailroom(buf) < 100 + total_len &&
+		    wpabuf_resize(&buf, 100 + total_len) < 0) {
+			wpa_printf(MSG_ERROR,
+				   "MLD: Could not allocate buffer for constructing MLE");
+			wpabuf_free(buf);
+			return eid;
+		}
 
 		/* Per-STA Profile subelement */
 		wpabuf_put_u8(buf, MULTI_LINK_SUB_ELEM_ID_PER_STA_PROFILE);
@@ -1736,9 +1674,10 @@ void hostapd_link_reconf_resp_tx_status(struct hostapd_data *hapd,
 			if (i == MAX_NUM_MLD_LINKS) {
 				wpa_printf(MSG_INFO,
 					   "MLD: No new assoc STA could be found; disconnect STA");
-				hostapd_notif_disassoc_mld(assoc_hapd, sta,
-							   sta->addr);
-				goto exit;
+				hostapd_notif_disassoc_mld(assoc_hapd,
+							   assoc_sta,
+							   assoc_sta->addr);
+				return;
 			}
 			wpa_printf(MSG_DEBUG, "MLD: New assoc link=%d", i);
 
@@ -1942,7 +1881,7 @@ hostapd_send_link_reconf_resp(struct hostapd_data *hapd,
 			      struct sta_info *assoc_sta,
 			      struct link_reconf_req_list *req_list)
 {
-	u8 *buf, *orig_pos, *pos;
+	u8 *buf, *orig_pos, *pos, *end;
 	struct ieee80211_mgmt *mgmt;
 	struct link_reconf_req_info *info;
 	struct mld_info mld;
@@ -2020,6 +1959,7 @@ hostapd_send_link_reconf_resp(struct hostapd_data *hapd,
 			   len);
 		return -1;
 	}
+	end = buf + len;
 
 	mgmt = (struct ieee80211_mgmt *) buf;
 	mgmt->frame_control = IEEE80211_FC(WLAN_FC_TYPE_MGMT,
@@ -2066,7 +2006,11 @@ hostapd_send_link_reconf_resp(struct hostapd_data *hapd,
 		u8 *kde_pos = pos;
 
 		kde_pos = wpa_auth_ml_group_kdes(assoc_sta->wpa_sm, ++kde_pos,
-						 req_list->links_add_ok);
+						 end, req_list->links_add_ok);
+		if (!kde_pos) {
+			reject_all = true;
+			goto reject_all_req;
+		}
 		*pos = kde_pos - pos - 1;
 		if (kde_len - 1 != *pos) {
 			reject_all = true;
@@ -2207,6 +2151,9 @@ hostapd_parse_link_reconf_req_sta_profile(struct hostapd_data *hapd,
 	int ret = -1;
 	u16 status;
 
+	wpa_hexdump(MSG_MSGDUMP, "MLD: Link Reconfig Request subelement",
+		    buf, len);
+
 	if (len < sizeof(*elem) + 2UL)
 		goto out;
 
@@ -2296,7 +2243,7 @@ hostapd_parse_link_reconf_req_sta_profile(struct hostapd_data *hapd,
 	sta_info_len += nstr_bitmap_size;
 
 	sta_info = per_sta_prof->variable;
-	if (*sta_info > end - sta_info) {
+	if (sta_info >= end || *sta_info > end - sta_info) {
 		wpa_printf(MSG_DEBUG, "MLD: Not enough room for STA Info");
 		goto out;
 	}
@@ -2309,6 +2256,7 @@ hostapd_parse_link_reconf_req_sta_profile(struct hostapd_data *hapd,
 	}
 
 	sta_info_len = *sta_info;
+	wpa_hexdump(MSG_MSGDUMP, "MLD: STA Info", sta_info, sta_info_len);
 
 	os_memcpy(sta_addr, sta_info + 1, ETH_ALEN);
 	wpa_printf(MSG_DEBUG, "MLD: Link STA addr=" MACSTR, MAC2STR(sta_addr));
@@ -2384,6 +2332,10 @@ hostapd_parse_link_reconf_req_sta_profile(struct hostapd_data *hapd,
 	ret = 0;
 
 add_to_list:
+	if (sta_info && sta_prof_len)
+		wpa_hexdump(MSG_MSGDUMP, "MLD: STA Profile",
+			    sta_info, sta_prof_len);
+
 	info = os_zalloc(sizeof(struct link_reconf_req_info) + sta_prof_len);
 	if (!info) {
 		wpa_printf(MSG_DEBUG, "MLD: Failed to allocate request info");

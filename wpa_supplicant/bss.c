@@ -1391,6 +1391,41 @@ const u8 * wpa_bss_get_ie_ext(const struct wpa_bss *bss, u8 ext)
 
 
 /**
+ * wpa_bss_get_time_zone - Fetch the advertised time zone from a BSS entry
+ * @bss: BSS table entry
+ * @buf: Buffer for returning the time zone string
+ * @buflen: Length of the buffer in octets
+ * Returns: Length of the time zone string or -1 if not available
+ *
+ * This function fetches the Time Zone element (IEEE Std 802.11) from the
+ * Probe Response or Beacon frame elements of the BSS entry. The returned
+ * string is in the format specified in IEEE Std 1003.1 for the TZ environment
+ * variable. Since consumers may use the string to configure the local time
+ * zone, any element containing characters outside printable ASCII is
+ * rejected rather than returned.
+ */
+int wpa_bss_get_time_zone(const struct wpa_bss *bss, char *buf, size_t buflen)
+{
+	const u8 *ie;
+	size_t len, i;
+
+	ie = wpa_bss_get_ie(bss, WLAN_EID_TIME_ZONE);
+	if (!ie || ie[1] == 0 || (size_t) ie[1] + 1 > buflen)
+		return -1;
+
+	len = ie[1];
+	for (i = 0; i < len; i++) {
+		if (ie[2 + i] < 32 || ie[2 + i] > 126)
+			return -1;
+	}
+
+	os_memcpy(buf, &ie[2], len);
+	buf[len] = '\0';
+	return len;
+}
+
+
+/**
  * wpa_bss_get_vendor_ie - Fetch a vendor information element from a BSS entry
  * @bss: BSS table entry
  * @vendor_type: Vendor type (four octets starting the IE payload)
@@ -1720,6 +1755,16 @@ wpa_bss_validate_rsne_ml(struct wpa_supplicant *wpa_s, struct wpa_ssid *ssid,
 	const u8 *ies_pos = wpa_bss_ie_ptr(bss);
 	size_t ies_len = bss->ie_len ? bss->ie_len : bss->beacon_ie_len;
 
+	if (wpas_security_profile_active(wpa_s) && ssid->security_profiles) {
+		const u8 *sp;
+
+		/* A security profile match is sufficient to allow the link to
+		 * be used. */
+		sp = wpa_bss_get_ie_ext(bss, WLAN_EID_EXT_SECURITY_PROFILE);
+		if (security_profile_select_best(sp, ssid->security_profiles))
+			return true;
+	}
+
 	if (ieee802_11_parse_elems(ies_pos, ies_len, &elems, 0) ==
 	    ParseFailed) {
 		wpa_dbg(wpa_s, MSG_DEBUG, "MLD: Failed to parse elements");
@@ -1759,6 +1804,44 @@ wpa_bss_validate_rsne_ml(struct wpa_supplicant *wpa_s, struct wpa_ssid *ssid,
 		return false;
 	}
 
+	/*
+	 * Security Profile element preference (IEEE P802.11bn/D2.0, 37.33):
+	 * If this link's AP advertises a Security Profile element whose
+	 * profile number implies an AKM/cipher that matches the STA's
+	 * config, augment wpa_ie.key_mgmt/pairwise_cipher so the checks below
+	 * pass even when the RSNE/RSNOE/RSNO2E does not explicitly list those
+	 * values. Without this, an AP MLD that only advertises CCMP/legacy AKMs
+	 * in its RSNE but supports GCMP-256 via a Security Profile would have
+	 * this link (and potentially all links, since they share the same
+	 * requirement) wrongly excluded from the usable-links bitmap.
+	 */
+	if (wpas_security_profile_active(wpa_s)) {
+		const u8 *sp;
+		int sp_key_mgmt;
+
+		sp = wpa_bss_get_ie_ext(bss, WLAN_EID_EXT_SECURITY_PROFILE);
+
+		sp_key_mgmt = security_profile_get_key_mgmt(
+			sp, ssid->key_mgmt, ssid->security_profiles);
+		if (!sp_key_mgmt ||
+		    !(ssid->pairwise_cipher & WPA_CIPHER_GCMP_256))
+			goto no_sp_match;
+
+		if (!(wpa_ie.pairwise_cipher & WPA_CIPHER_GCMP_256)) {
+			wpa_dbg(wpa_s, MSG_DEBUG,
+				"MLD: Security Profile element overrides RSNE pairwise cipher (GCMP-256)");
+			wpa_ie.pairwise_cipher |= WPA_CIPHER_GCMP_256;
+		}
+
+		if (!(wpa_ie.key_mgmt & ssid->key_mgmt)) {
+			wpa_dbg(wpa_s, MSG_DEBUG,
+				"MLD: Security Profile element overrides RSN element AKM (key_mgmt=0x%x)",
+				sp_key_mgmt);
+			wpa_ie.key_mgmt |= sp_key_mgmt;
+		}
+	}
+no_sp_match:
+
 	wpa_ie.key_mgmt &= ~(WPA_KEY_MGMT_PSK | WPA_KEY_MGMT_FT_PSK |
 			     WPA_KEY_MGMT_PSK_SHA256);
 	if (!(wpa_ie.key_mgmt & ssid->key_mgmt)) {
@@ -1797,6 +1880,20 @@ wpa_bss_validate_rsne_ml(struct wpa_supplicant *wpa_s, struct wpa_ssid *ssid,
 }
 
 
+/*
+ * SME-based association with an AP MLD requires the driver to have a
+ * sufficiently recent scan entry for every requested link. With nl80211-based
+ * drivers, cfg80211 rejects the association if the BSS entry for any link is
+ * older than 30 seconds (IEEE80211_SCAN_RESULT_EXPIRE). Since the BSS table in
+ * wpa_supplicant keeps entries considerably longer than that
+ * (bss_expiration_age, 180 seconds by default) and does not refresh entries for
+ * the links of the current AP MLD while associated, consider an affiliated link
+ * with an older scan entry to be missing so that an ML probe request gets used
+ * to refresh the information before association. Leave some margin below the
+ * kernel limit to cover the time needed for authentication.
+ */
+#define WPA_BSS_ML_LINK_FRESH_AGE 25 /* seconds */
+
 /**
  * wpa_bss_get_usable_links - Retrieve the usable links of the AP MLD
  * @wpa_s: Pointer to wpa_supplicant data
@@ -1812,12 +1909,15 @@ u16 wpa_bss_get_usable_links(struct wpa_supplicant *wpa_s, struct wpa_bss *bss,
 			     struct wpa_ssid *ssid, u16 *missing_links)
 {
 	struct wpa_ie_data rsne;
+	struct os_reltime now;
 	int rsne_type;
 	u16 usable_links = 0;
 	u8 link_id;
 
 	if (!bss->valid_links)
 		return 0;
+
+	os_get_reltime(&now);
 
 	rsne_type = -1;
 	os_memset(&rsne, 0, sizeof(rsne));
@@ -1846,6 +1946,17 @@ u16 wpa_bss_get_usable_links(struct wpa_supplicant *wpa_s, struct wpa_bss *bss,
 						      bss->mld_links[link_id].bssid);
 
 		if (!neigh_bss) {
+			if (missing_links)
+				*missing_links |= BIT(link_id);
+			continue;
+		}
+
+		if (os_reltime_expired(&now, &neigh_bss->last_update,
+				       WPA_BSS_ML_LINK_FRESH_AGE)) {
+			wpa_dbg(wpa_s, MSG_DEBUG,
+				"MLD: Scan entry for neighbor " MACSTR
+				" is too old for association; consider link %u missing",
+				MAC2STR(neigh_bss->bssid), link_id);
 			if (missing_links)
 				*missing_links |= BIT(link_id);
 			continue;
@@ -2485,4 +2596,13 @@ const u8 * wpa_bss_get_rsnxe(struct wpa_supplicant *wpa_s,
 
 out:
 	return wpa_bss_get_ie(bss, WLAN_EID_RSNX);
+}
+
+
+bool wpa_bss_security_profile_enabled(const struct wpa_bss *bss, int profile)
+{
+	const u8 *sp;
+
+	sp = wpa_bss_get_ie_ext(bss, WLAN_EID_EXT_SECURITY_PROFILE);
+	return security_profile_is_enabled(sp, profile);
 }

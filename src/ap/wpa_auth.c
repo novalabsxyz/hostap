@@ -12,6 +12,7 @@
 #include "utils/eloop.h"
 #include "utils/state_machine.h"
 #include "utils/bitfield.h"
+#include "common/ieee802_11_common.h"
 #include "common/ieee802_11_defs.h"
 #include "common/ocv.h"
 #include "common/dpp.h"
@@ -27,9 +28,7 @@
 #include "crypto/random.h"
 #include "eapol_auth/eapol_auth_sm.h"
 #include "drivers/driver.h"
-#include "ap_config.h"
-#include "ieee802_11.h"
-#include "sta_info.h"
+#include "mld.h"
 #include "wpa_auth.h"
 #include "pmksa_cache_auth.h"
 #include "wpa_auth_i.h"
@@ -44,7 +43,7 @@
 static void wpa_send_eapol_timeout(void *eloop_ctx, void *timeout_ctx);
 static int wpa_sm_step(struct wpa_state_machine *sm);
 static int wpa_verify_key_mic(int akmp, size_t pmk_len, struct wpa_ptk *PTK,
-			      u8 *data, size_t data_len);
+			      u8 *data, size_t data_len, u16 pasn_group);
 #ifdef CONFIG_FILS
 static int wpa_aead_decrypt(struct wpa_state_machine *sm, struct wpa_ptk *ptk,
 			    u8 *buf, size_t buf_len, u16 *_key_data_len);
@@ -1078,7 +1077,7 @@ wpa_auth_sta_init(struct wpa_authenticator *wpa_auth, const u8 *addr,
 #ifdef CONFIG_ENC_ASSOC
 void wpa_store_eppke_pmk_ptk_sm(struct wpa_state_machine *sm,
 				const struct wpa_ptk *ptk, const u8 *pmk,
-				size_t pmk_len)
+				size_t pmk_len, u16 pasn_group)
 {
 	os_memcpy(&sm->PTK, ptk, sizeof(struct wpa_ptk));
 	os_memcpy(sm->PMK, pmk, pmk_len);
@@ -1086,6 +1085,7 @@ void wpa_store_eppke_pmk_ptk_sm(struct wpa_state_machine *sm,
 	sm->PTK_valid = true;
 	sm->pairwise_set = true;
 	sm->hash_alg = ptk->hash_alg;
+	sm->pasn_group = pasn_group;
 }
 #endif /* CONFIG_ENC_ASSOC */
 
@@ -1493,7 +1493,7 @@ static int wpa_try_alt_snonce(struct wpa_state_machine *sm, u8 *data,
 			break;
 
 		if (wpa_verify_key_mic(sm->wpa_key_mgmt, pmk_len, &PTK,
-				       data, data_len) == 0) {
+				       data, data_len, sm->pasn_group) == 0) {
 			if (sm->PMK != pmk) {
 				os_memcpy(sm->PMK, pmk, pmk_len);
 				sm->pmk_len = pmk_len;
@@ -1717,7 +1717,8 @@ void wpa_receive(struct wpa_authenticator *wpa_auth,
 
 	wpa_hexdump(MSG_MSGDUMP, "WPA: RX EAPOL data", data, data_len);
 
-	mic_len = wpa_mic_len(sm->wpa_key_mgmt, sm->pmk_len, sm->hash_alg);
+	mic_len = wpa_mic_len(sm->wpa_key_mgmt, sm->pmk_len, sm->hash_alg,
+			      sm->pasn_group);
 	keyhdrlen = sizeof(*key) + mic_len + 2;
 
 	if (data_len < sizeof(*hdr) + keyhdrlen) {
@@ -1936,7 +1937,7 @@ void wpa_receive(struct wpa_authenticator *wpa_auth,
 	if (sm->PTK_valid && !sm->update_snonce) {
 		if (mic_len &&
 		    wpa_verify_key_mic(sm->wpa_key_mgmt, sm->pmk_len, &sm->PTK,
-				       data, data_len) &&
+				       data, data_len, sm->pasn_group) &&
 		    (msg != PAIRWISE_4 || !sm->alt_snonce_valid ||
 		     wpa_try_alt_snonce(sm, data, data_len))) {
 			wpa_auth_logger(wpa_auth, wpa_auth_get_spa(sm),
@@ -2145,7 +2146,8 @@ void __wpa_send_eapol(struct wpa_authenticator *wpa_auth,
 	int i;
 	u8 *key_mic, *key_data;
 
-	mic_len = wpa_mic_len(sm->wpa_key_mgmt, sm->pmk_len, sm->hash_alg);
+	mic_len = wpa_mic_len(sm->wpa_key_mgmt, sm->pmk_len, sm->hash_alg,
+			      sm->pasn_group);
 	keyhdrlen = sizeof(*key) + mic_len + 2;
 
 	len = sizeof(struct ieee802_1x_hdr) + keyhdrlen;
@@ -2330,7 +2332,8 @@ void __wpa_send_eapol(struct wpa_authenticator *wpa_auth,
 
 		if (wpa_eapol_key_mic(sm->PTK.kck, sm->PTK.kck_len,
 				      sm->wpa_key_mgmt, sm->hash_alg, version,
-				      (u8 *) hdr, len, key_mic) < 0) {
+				      (u8 *) hdr, len, key_mic,
+				      sm->pasn_group) < 0) {
 			os_free(hdr);
 			return;
 		}
@@ -2422,14 +2425,14 @@ skip_tx:
 
 
 static int wpa_verify_key_mic(int akmp, size_t pmk_len, struct wpa_ptk *PTK,
-			      u8 *data, size_t data_len)
+			      u8 *data, size_t data_len, u16 pasn_group)
 {
 	struct ieee802_1x_hdr *hdr;
 	struct wpa_eapol_key *key;
 	u16 key_info;
 	int ret = 0;
 	u8 mic[WPA_EAPOL_KEY_MIC_MAX_LEN], *mic_pos;
-	size_t mic_len = wpa_mic_len(akmp, pmk_len, PTK->hash_alg);
+	size_t mic_len = wpa_mic_len(akmp, pmk_len, PTK->hash_alg, pasn_group);
 
 	if (data_len < sizeof(*hdr) + sizeof(*key))
 		return -1;
@@ -2442,7 +2445,7 @@ static int wpa_verify_key_mic(int akmp, size_t pmk_len, struct wpa_ptk *PTK,
 	os_memset(mic_pos, 0, mic_len);
 	if (wpa_eapol_key_mic(PTK->kck, PTK->kck_len, akmp, PTK->hash_alg,
 			      key_info & WPA_KEY_INFO_TYPE_MASK,
-			      data, data_len, mic_pos) ||
+			      data, data_len, mic_pos, pasn_group) ||
 	    os_memcmp_const(mic, mic_pos, mic_len) != 0)
 		ret = -1;
 	os_memcpy(mic_pos, mic, mic_len);
@@ -2507,10 +2510,11 @@ int wpa_auth_sm_event(struct wpa_state_machine *sm, enum wpa_event event)
 		break;
 	case WPA_REAUTH:
 	case WPA_REAUTH_EAPOL:
-		if (event == WPA_REAUTH && sm->auth_alg == WLAN_AUTH_EPPKE &&
-		    !sm->started) {
+		if (event == WPA_REAUTH && !sm->started &&
+		    (sm->auth_alg == WLAN_AUTH_EPPKE ||
+		     sm->auth_alg == WLAN_AUTH_802_1X)) {
 			wpa_printf(MSG_DEBUG,
-				   "EPPKE: Do not start state machine for a STA that has used EPPKE and reassociates");
+				   "Do not start state machine for a STA that reassociates after authentication in Authentication frames");
 			break;
 		}
 
@@ -3050,7 +3054,8 @@ SM_STATE(WPA_PTK, PTKSTART)
 				  wpa_auth_get_aa(sm),
 				  wpa_auth_get_spa(sm),
 				  &pmkid[2 + RSN_SELECTOR_LEN],
-				  sm->wpa_key_mgmt);
+				  sm->wpa_key_mgmt,
+				  RSN_HASH_NOT_SPECIFIED);
 			wpa_hexdump(MSG_DEBUG,
 				    "RSN: Message 1/4 PMKID derived from PMK",
 				    &pmkid[2 + RSN_SELECTOR_LEN], PMKID_LEN);
@@ -3156,7 +3161,8 @@ static int wpa_derive_ptk(struct wpa_state_machine *sm, const u8 *snonce,
 	ret = wpa_pmk_to_ptk(pmk, pmk_len, "Pairwise key expansion",
 			     wpa_auth_get_aa(sm), wpa_auth_get_spa(sm),
 			     sm->ANonce, snonce, ptk, akmp,
-			     sm->pairwise, z, z_len, kdk_len);
+			     sm->pairwise, z, z_len, kdk_len,
+			     sm->pasn_group);
 	if (ret) {
 		wpa_printf(MSG_DEBUG,
 			   "WPA: PTK derivation failed");
@@ -3888,7 +3894,8 @@ SM_STATE(WPA_PTK, PTKCALCNEGOTIATING)
 	sm->update_snonce = false;
 	os_memset(&PTK, 0, sizeof(PTK));
 
-	mic_len = wpa_mic_len(sm->wpa_key_mgmt, sm->pmk_len, sm->hash_alg);
+	mic_len = wpa_mic_len(sm->wpa_key_mgmt, sm->pmk_len, sm->hash_alg,
+			      sm->pasn_group);
 
 	derive_kdk = sm->wpa_auth->conf.secure_ltf &&
 		ieee802_11_rsnx_capab(sm->rsnxe, WLAN_RSNX_CAPAB_SECURE_LTF);
@@ -3932,7 +3939,8 @@ SM_STATE(WPA_PTK, PTKCALCNEGOTIATING)
 		if (mic_len &&
 		    wpa_verify_key_mic(sm->wpa_key_mgmt, pmk_len, &PTK,
 				       sm->last_rx_eapol_key,
-				       sm->last_rx_eapol_key_len) == 0) {
+				       sm->last_rx_eapol_key_len,
+				       sm->pasn_group) == 0) {
 			if (sm->PMK != pmk) {
 				os_memcpy(sm->PMK, pmk, pmk_len);
 				sm->pmk_len = pmk_len;
@@ -4151,8 +4159,7 @@ SM_STATE(WPA_PTK, PTKCALCNEGOTIATING)
 	/* Verify RSN Selection element for RSN overriding */
 	if ((wpa_auth->conf.rsn_override_key_mgmt ||
 	     wpa_auth->conf.rsn_override_key_mgmt_2) &&
-	    ((rsn_is_snonce_cookie(sm->SNonce) && !kde.rsn_selection) ||
-	     (!rsn_is_snonce_cookie(sm->SNonce) && kde.rsn_selection) ||
+	    ((!rsn_is_snonce_cookie(sm->SNonce) && kde.rsn_selection) ||
 	     (sm->rsn_selection && !kde.rsn_selection) ||
 	     (!sm->rsn_selection && kde.rsn_selection) ||
 	     (sm->rsn_selection && kde.rsn_selection &&
@@ -4219,7 +4226,7 @@ SM_STATE(WPA_PTK, PTKCALCNEGOTIATING)
 	if (wpa_auth_validate_ml_kdes_m2(sm, &kde) < 0) {
 		wpa_sta_disconnect(wpa_auth, sm->addr,
 				   WLAN_REASON_PREV_AUTH_NOT_VALID);
-		return;
+		goto out;
 	}
 
 	if (vlan_id && wpa_key_mgmt_wpa_psk(sm->wpa_key_mgmt) &&
@@ -4555,7 +4562,7 @@ size_t wpa_auth_ml_group_kdes_len(struct wpa_state_machine *sm, u16 req_links)
 }
 
 
-u8 * wpa_auth_ml_group_kdes(struct wpa_state_machine *sm, u8 *pos,
+u8 * wpa_auth_ml_group_kdes(struct wpa_state_machine *sm, u8 *pos, u8 *end,
 			    u16 req_links)
 {
 	struct wpa_auth_ml_key_info ml_key_info;
@@ -4600,6 +4607,13 @@ u8 * wpa_auth_ml_group_kdes(struct wpa_state_machine *sm, u8 *pos,
 				ml_key_info.links[i].gtk,
 				ml_key_info.links[i].gtk_len);
 
+		if (2 + RSN_SELECTOR_LEN + 1 + 6 +
+		    ml_key_info.links[i].gtk_len > end - pos) {
+			wpa_printf(MSG_INFO,
+				   "RSN: Not enough room in the buffer for MLO GTK");
+			return NULL;
+		}
+
 		*pos++ = WLAN_EID_VENDOR_SPECIFIC;
 		*pos++ = RSN_SELECTOR_LEN + 1 + 6 +
 			ml_key_info.links[i].gtk_len;
@@ -4635,6 +4649,14 @@ u8 * wpa_auth_ml_group_kdes(struct wpa_state_machine *sm, u8 *pos,
 		wpa_hexdump_key(MSG_DEBUG, "RSN: MLO IGTK",
 				ml_key_info.links[i].igtk,
 				ml_key_info.links[i].igtk_len);
+
+		if ((long int) (2 + RSN_SELECTOR_LEN + 2 + 1 +
+				sizeof(ml_key_info.links[i].ipn) +
+				ml_key_info.links[i].igtk_len) > end - pos) {
+			wpa_printf(MSG_INFO,
+				   "RSN: Not enough room in the buffer for MLO IGTK");
+			return NULL;
+		}
 
 		*pos++ = WLAN_EID_VENDOR_SPECIFIC;
 		*pos++ = RSN_SELECTOR_LEN + 2 + 1 +
@@ -4679,6 +4701,14 @@ u8 * wpa_auth_ml_group_kdes(struct wpa_state_machine *sm, u8 *pos,
 		wpa_hexdump_key(MSG_DEBUG, "RSN: MLO BIGTK",
 				ml_key_info.links[i].bigtk,
 				ml_key_info.links[i].igtk_len);
+
+		if ((long int) (2 + RSN_SELECTOR_LEN + 2 + 1 +
+				sizeof(ml_key_info.links[i].bipn) +
+				ml_key_info.links[i].igtk_len) > end - pos) {
+			wpa_printf(MSG_INFO,
+				   "RSN: Not enough room in the buffer for MLO BIGTK");
+			return NULL;
+		}
 
 		*pos++ = WLAN_EID_VENDOR_SPECIFIC;
 		*pos++ = RSN_SELECTOR_LEN + 2 + 1 +
@@ -4777,7 +4807,7 @@ static size_t wpa_auth_ml_kdes_len(struct wpa_state_machine *sm)
 }
 
 
-static u8 * wpa_auth_ml_kdes(struct wpa_state_machine *sm, u8 *pos)
+static u8 * wpa_auth_ml_kdes(struct wpa_state_machine *sm, u8 *pos, u8 *end)
 {
 #ifdef CONFIG_IEEE80211BE
 	u8 link_id;
@@ -4900,7 +4930,7 @@ static u8 * wpa_auth_ml_kdes(struct wpa_state_machine *sm, u8 *pos)
 	wpa_printf(MSG_DEBUG,
 		   "RSN: MLO Link KDEs and RSN Override Link KDEs len = %td",
 		   pos - start);
-	pos = wpa_auth_ml_group_kdes(sm, pos, KDE_ALL_LINKS);
+	pos = wpa_auth_ml_group_kdes(sm, pos, end, KDE_ALL_LINKS);
 #endif /* CONFIG_IEEE80211BE */
 
 	return pos;
@@ -5234,6 +5264,9 @@ SM_STATE(WPA_PTK, PTKINITNEGOTIATING)
 		kde_len += wpabuf_len(conf->eapol_m3_elements);
 #endif /* CONFIG_TESTING_OPTIONS */
 
+	if (sm->security_profile)
+		kde_len += conf->security_profile_len;
+
 	kde = os_malloc(kde_len);
 	if (!kde)
 		goto done;
@@ -5346,7 +5379,7 @@ SM_STATE(WPA_PTK, PTKINITNEGOTIATING)
 	}
 #endif /* CONFIG_DPP2 */
 
-	pos = wpa_auth_ml_kdes(sm, pos);
+	pos = wpa_auth_ml_kdes(sm, pos, kde + kde_len);
 	if (!pos) {
 		wpa_printf(MSG_ERROR, "RSN: Failed to add MLO KDEs");
 		goto done;
@@ -5387,10 +5420,21 @@ SM_STATE(WPA_PTK, PTKINITNEGOTIATING)
 		encr = 0;
 #endif /* CONFIG_TESTING_OPTIONS */
 
+	/*
+	 * Add own Security Profile element to message 3 if STA used a security
+	 * profile for the association.
+	 */
+	if (sm->security_profile) {
+		os_memcpy(pos, conf->security_profile,
+			  conf->security_profile_len);
+		pos += conf->security_profile_len;
+	}
+
 	wpa_send_eapol(sm->wpa_auth, sm,
 		       (secure ? WPA_KEY_INFO_SECURE : 0) |
 		       (wpa_mic_len(sm->wpa_key_mgmt, sm->pmk_len,
-				    sm->hash_alg) ? WPA_KEY_INFO_MIC : 0) |
+				    sm->hash_alg, sm->pasn_group) ?
+			WPA_KEY_INFO_MIC : 0) |
 		       WPA_KEY_INFO_ACK | WPA_KEY_INFO_INSTALL |
 		       WPA_KEY_INFO_KEY_TYPE,
 		       _rsc, sm->ANonce, kde, pos - kde, 0, encr);
@@ -5419,7 +5463,8 @@ static int wpa_auth_validate_ml_kdes_m4(struct wpa_state_machine *sm)
 	 * Note: last_rx_eapol_key length fields have already been validated in
 	 * wpa_receive().
 	 */
-	mic_len = wpa_mic_len(sm->wpa_key_mgmt, sm->pmk_len, sm->hash_alg);
+	mic_len = wpa_mic_len(sm->wpa_key_mgmt, sm->pmk_len, sm->hash_alg,
+			      sm->pasn_group);
 
 	hdr = (const struct ieee802_1x_hdr *) sm->last_rx_eapol_key;
 	key = (const struct wpa_eapol_key *) (hdr + 1);
@@ -5774,7 +5819,12 @@ SM_STATE(WPA_PTK_GROUP, REKEYNEGOTIATING)
 				return;
 
 			kde = pos = kde_buf;
-			pos = wpa_auth_ml_group_kdes(sm, pos, KDE_ALL_LINKS);
+			pos = wpa_auth_ml_group_kdes(sm, pos, kde_buf + kde_len,
+						     KDE_ALL_LINKS);
+			if (!pos) {
+				os_free(kde_buf);
+				return;
+			}
 			kde_len = pos - kde_buf;
 		}
 #endif /* CONFIG_IEEE80211BE */
@@ -5786,7 +5836,8 @@ SM_STATE(WPA_PTK_GROUP, REKEYNEGOTIATING)
 	wpa_send_eapol(sm->wpa_auth, sm,
 		       WPA_KEY_INFO_SECURE |
 		       (wpa_mic_len(sm->wpa_key_mgmt, sm->pmk_len,
-				    sm->hash_alg) ? WPA_KEY_INFO_MIC : 0) |
+				    sm->hash_alg, sm->pasn_group) ?
+			WPA_KEY_INFO_MIC : 0) |
 		       WPA_KEY_INFO_ACK |
 		       (!sm->Pair ? WPA_KEY_INFO_INSTALL : 0),
 		       rsc, NULL, kde, kde_len, gsm->GN, 1);
@@ -5811,7 +5862,8 @@ SM_STATE(WPA_PTK_GROUP, REKEYESTABLISHED)
 	sm->EAPOLKeyReceived = false;
 
 #ifdef CONFIG_OCV
-	mic_len = wpa_mic_len(sm->wpa_key_mgmt, sm->pmk_len, sm->hash_alg);
+	mic_len = wpa_mic_len(sm->wpa_key_mgmt, sm->pmk_len, sm->hash_alg,
+			      sm->pasn_group);
 
 	/*
 	 * Note: last_rx_eapol_key length fields have already been validated in
@@ -6702,6 +6754,15 @@ int wpa_get_mib_sta(struct wpa_state_machine *sm, char *buf, size_t buflen)
 		return len;
 	len += ret;
 
+	if (sm->security_profile) {
+		ret = os_snprintf(buf + len, buflen - len,
+				  "security_profile=%u\n",
+				  sm->security_profile->number);
+		if (os_snprintf_error(buflen - len, ret))
+			return len;
+		len += ret;
+	}
+
 	return len;
 }
 
@@ -6836,7 +6897,8 @@ int wpa_auth_pmksa_add(struct wpa_state_machine *sm, const u8 *pmk,
 				 sm->PTK.kck, sm->PTK.kck_len,
 				 wpa_auth_get_aa(sm),
 				 wpa_auth_get_spa(sm), session_timeout,
-				 eapol, sm->wpa_key_mgmt))
+				 eapol, sm->wpa_key_mgmt,
+				 RSN_HASH_NOT_SPECIFIED))
 		return 0;
 
 	return -1;
@@ -6856,7 +6918,8 @@ int wpa_auth_pmksa_add_preauth(struct wpa_authenticator *wpa_auth,
 				 NULL, 0,
 				 wpa_auth->addr,
 				 sta_addr, session_timeout, eapol,
-				 WPA_KEY_MGMT_IEEE8021X))
+				 WPA_KEY_MGMT_IEEE8021X,
+				 RSN_HASH_NOT_SPECIFIED))
 		return 0;
 
 	return -1;
@@ -6886,7 +6949,8 @@ int wpa_auth_pmksa_add_sae(struct wpa_authenticator *wpa_auth, const u8 *addr,
 #endif /* CONFIG_IEEE80211BE */
 
 	entry = pmksa_cache_auth_add(pmksa, pmk, pmk_len, pmkid, NULL, 0,
-				     aa, addr, 0, NULL, akmp);
+				     aa, addr, 0, NULL, akmp,
+				     RSN_HASH_NOT_SPECIFIED);
 	if (!entry)
 		return -1;
 
@@ -6928,7 +6992,8 @@ int wpa_auth_pmksa_add2(struct wpa_authenticator *wpa_auth, const u8 *addr,
 	}
 #endif /* CONFIG_IEEE80211BE */
 	entry = pmksa_cache_auth_add(pmksa, pmk, pmk_len, pmkid, NULL, 0, aa,
-				     addr, session_timeout, NULL, akmp);
+				     addr, session_timeout, NULL, akmp,
+				     RSN_HASH_NOT_SPECIFIED);
 	if (!entry)
 		return -1;
 
@@ -7034,7 +7099,8 @@ wpa_auth_pmksa_create_entry(const u8 *aa, const u8 *spa, const u8 *pmk,
 	struct os_reltime now;
 
 	entry = pmksa_cache_auth_create_entry(pmk, pmk_len, pmkid, NULL, 0, aa,
-					      spa, 0, NULL, akmp);
+					      spa, 0, NULL, akmp,
+					      RSN_HASH_NOT_SPECIFIED);
 	if (!entry)
 		return NULL;
 
@@ -7121,6 +7187,16 @@ void wpa_auth_pmksa_set_to_sm(struct rsn_pmksa_cache_entry *pmksa,
 	*pmk_len = pmksa->pmk_len;
 	os_memcpy(pmkid, pmksa->pmkid, PMKID_LEN);
 	os_memcpy(wpa_auth->dot11RSNAPMKIDUsed, pmksa->pmkid, PMKID_LEN);
+}
+
+
+void wpa_auth_sm_set_pmksa_epp(struct wpa_state_machine *sm,
+			       struct rsn_pmksa_cache_entry *pmksa)
+{
+	if (sm) {
+		sm->pmksa = pmksa;
+		sm->epp = 1;
+	}
 }
 
 
@@ -7580,6 +7656,14 @@ void wpa_auth_set_ssid_protection(struct wpa_state_machine *sm, bool val)
 }
 
 
+void wpa_auth_set_security_profile(struct wpa_state_machine *sm,
+				   const struct security_profile_entry *val)
+{
+	if (sm)
+		sm->security_profile = val;
+}
+
+
 void wpa_auth_set_transition_disable(struct wpa_authenticator *wpa_auth,
 				     u8 val)
 {
@@ -7783,7 +7867,8 @@ int wpa_auth_resend_m3(struct wpa_state_machine *sm,
 	wpa_send_eapol(sm->wpa_auth, sm,
 		       (secure ? WPA_KEY_INFO_SECURE : 0) |
 		       (wpa_mic_len(sm->wpa_key_mgmt, sm->pmk_len,
-				    sm->hash_alg) ? WPA_KEY_INFO_MIC : 0) |
+				    sm->hash_alg, sm->pasn_group) ?
+			WPA_KEY_INFO_MIC : 0) |
 		       WPA_KEY_INFO_ACK | WPA_KEY_INFO_INSTALL |
 		       WPA_KEY_INFO_KEY_TYPE,
 		       _rsc, sm->ANonce, kde, pos - kde, 0, encr);
@@ -7850,7 +7935,8 @@ int wpa_auth_resend_group_m1(struct wpa_state_machine *sm,
 	wpa_send_eapol(sm->wpa_auth, sm,
 		       WPA_KEY_INFO_SECURE |
 		       (wpa_mic_len(sm->wpa_key_mgmt, sm->pmk_len,
-				    sm->hash_alg) ? WPA_KEY_INFO_MIC : 0) |
+				    sm->hash_alg,
+				    sm->pasn_group) ? WPA_KEY_INFO_MIC : 0) |
 		       WPA_KEY_INFO_ACK |
 		       (!sm->Pair ? WPA_KEY_INFO_INSTALL : 0),
 		       rsc, NULL, kde, kde_len, gsm->GN, 1);
@@ -8018,7 +8104,8 @@ bool wpa_auth_sm_known_sta_identification(struct wpa_state_machine *sm,
 		return false;
 	}
 
-	exp_mic_len = wpa_mic_len(sm->wpa_key_mgmt, sm->pmk_len, sm->hash_alg);
+	exp_mic_len = wpa_mic_len(sm->wpa_key_mgmt, sm->pmk_len, sm->hash_alg,
+				  sm->pasn_group);
 	if (mic_len != exp_mic_len) {
 		wpa_printf(MSG_DEBUG,
 			   "RSN: MIC length mismatch in Known STA Identification (received %zu, expected %zu)",
@@ -8036,7 +8123,8 @@ bool wpa_auth_sm_known_sta_identification(struct wpa_state_machine *sm,
 		ver = WPA_KEY_INFO_TYPE_HMAC_MD5_RC4;
 
 	if (wpa_eapol_key_mic(sm->PTK.kck, sm->PTK.kck_len, sm->wpa_key_mgmt,
-			      sm->hash_alg, ver, timestamp, 8, exp_mic) ||
+			      sm->hash_alg, ver, timestamp, 8, exp_mic,
+			      sm->pasn_group) ||
 	    os_memcmp_const(mic, exp_mic, exp_mic_len) != 0) {
 		wpa_printf(MSG_DEBUG,
 			   "RSN: Invalid MIC in Known STA Identification");
@@ -8056,7 +8144,7 @@ u8 * wpa_auth_eid_key_delivery(u8 *eid, size_t max_len,
 	u8 rsc[WPA_KEY_RSC_LEN] = {0}, *gtk;
 	struct wpa_group *gsm = sm->group;
 	u8 hdr[2];
-	u8 *kde, *buf;
+	u8 *kde, *buf, *end = eid + max_len;
 	const u8 *ptr;
 	size_t slice_len;
 	size_t buflen = 1024;
@@ -8066,19 +8154,23 @@ u8 * wpa_auth_eid_key_delivery(u8 *eid, size_t max_len,
 	/* TODO: Make sure there is sufficient length for the element */
 	buf = os_malloc(buflen);
 	if (!buf)
-		return eid;
+		return NULL;
 
 	ptr = buf;
 	kde = buf;
 	if (is_ml) {
 #ifdef CONFIG_IEEE80211BE
-		kde = wpa_auth_ml_group_kdes(sm, kde, KDE_ALL_LINKS);
+		kde = wpa_auth_ml_group_kdes(sm, kde, buf + buflen,
+					     KDE_ALL_LINKS);
+		if (!kde)
+			return NULL;
 		kde_len = wpa_auth_ml_group_kdes_len(sm, KDE_ALL_LINKS);
 #endif /* CONFIG_IEEE80211BE */
 	} else {
 		gtk = gsm->GTK[gsm->GN - 1];
 		gtk_len = gsm->GTK_len;
 		hdr[0] = gsm->GN & 0x03; /* KeyID bits */
+		hdr[1] = 0;
 		kde = wpa_add_kde(kde, RSN_KEY_DATA_GROUPKEY, hdr, sizeof(hdr),
 				  gtk, gtk_len);
 		kde = ieee80211w_kde_add(sm, kde);
@@ -8114,6 +8206,8 @@ u8 * wpa_auth_eid_key_delivery(u8 *eid, size_t max_len,
 	 * handle fragmentation.
 	 */
 	slice_len = kde_len <= 246 ? kde_len : 246;
+	if (3 + WPA_KEY_RSC_LEN + slice_len > (size_t) (end - eid))
+		goto not_room;
 	/* ElementID(0xff)|Length(1B)|ElementID Extn(1B)|RSC(8B)|KDE list */
 	*eid++ = WLAN_EID_EXTENSION;
 	*eid++ = slice_len + 1 + WPA_KEY_RSC_LEN;
@@ -8129,6 +8223,8 @@ u8 * wpa_auth_eid_key_delivery(u8 *eid, size_t max_len,
 
 	while (kde_len) {
 		slice_len = kde_len <= 255 ? kde_len : 255;
+		if (2 + slice_len > (size_t) (end - eid))
+			goto not_room;
 		*eid++ = WLAN_EID_FRAGMENT;
 		*eid++ = slice_len;
 		os_memcpy(eid, ptr, slice_len);
@@ -8138,8 +8234,14 @@ u8 * wpa_auth_eid_key_delivery(u8 *eid, size_t max_len,
 		kde_len -= slice_len;
 	}
 
+out:
 	bin_clear_free(buf, buflen);
 	return eid;
+not_room:
+	wpa_printf(MSG_ERROR,
+		   "Not enough room for writing Key Delivery element");
+	eid = NULL;
+	goto out;
 }
 
 

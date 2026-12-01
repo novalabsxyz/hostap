@@ -99,6 +99,7 @@ struct wpa_state_machine {
 	unsigned int is_wnmsleep:1;
 	unsigned int pmkid_set:1;
 	unsigned int spp_amsdu:1;
+	unsigned int epp:1;
 
 	unsigned int ptkstart_without_success;
 
@@ -196,6 +197,8 @@ struct wpa_state_machine {
 
 	struct wpabuf *sae_pw_id;
 	unsigned int sae_pw_id_counter;
+	const struct security_profile_entry *security_profile;
+	u16 pasn_group;
 };
 
 

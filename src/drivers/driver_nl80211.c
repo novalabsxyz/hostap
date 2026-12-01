@@ -977,11 +977,11 @@ static enum nl80211_iftype nl80211_get_ifmode(struct i802_bss *bss)
 }
 
 
-static int nl80211_get_macaddr(struct i802_bss *bss)
+int nl80211_get_macaddr(struct i802_bss *bss, u8 *addr)
 {
 	struct nl_msg *msg;
 	struct wiphy_idx_data data = {
-		.macaddr = bss->addr,
+		.macaddr = addr,
 	};
 
 	if (!(msg = nl80211_cmd_msg(bss, 0, NL80211_CMD_GET_INTERFACE)))
@@ -2945,7 +2945,8 @@ static int nl80211_mgmt_subscribe_non_ap(struct i802_bss *bss)
 #endif /* CONFIG_P2P */
 #ifdef CONFIG_NAN_USD
 	/* NAN SDF Public Action */
-	if (nl80211_register_action_frame2(bss, NAN_SDF_ACTION, 6, true) < 0) {
+	if (!drv->multicast_registrations ||
+	    nl80211_register_action_frame2(bss, NAN_SDF_ACTION, 6, true) < 0) {
 		/* fallback to non-multicast */
 		if (nl80211_register_action_frame2(bss, NAN_SDF_ACTION, 6,
 						   false) < 0)
@@ -3242,6 +3243,9 @@ static void nl80211_mgmt_unsubscribe(struct i802_bss *bss, const char *reason)
 	wpa_printf(MSG_DEBUG, "nl80211: Unsubscribe mgmt frames handle %p "
 		   "(%s)", bss->nl_mgmt, reason);
 	nl80211_destroy_eloop_handle(&bss->nl_mgmt, 0);
+#ifdef CONFIG_NAN
+	bss->drv->nan_beacons_registered = 0;
+#endif /* CONFIG_NAN */
 
 	nl80211_put_wiphy_data_ap(bss);
 }
@@ -3564,7 +3568,7 @@ wpa_driver_nl80211_finish_drv_init(struct i802_bss *bss, const u8 *set_addr,
 	}
 
 	if (!nl80211_is_netdev_iftype(nl80211_get_ifmode(bss)))
-		nl80211_get_macaddr(bss);
+		nl80211_get_macaddr(bss, bss->addr);
 
 	wpa_driver_nl80211_drv_init_rfkill(drv);
 
@@ -6039,21 +6043,28 @@ static int wpa_driver_nl80211_set_ap(void *priv,
 		wpa_printf(MSG_DEBUG, "nl80211: he_spr_ctrl=0x%x",
 			   params->he_spr_ctrl);
 
+		/* The HE OBSS PD offset attributes were added with incorrect
+		 * range 1-20 in cfg80211. 0 is a valid value, but that gets
+		 * rejected. As a workaround, omit these elements when their
+		 * value is 0 since cfg80211 ends up using that as 0. */
 		if (!spr ||
 		    nla_put_u8(msg, NL80211_HE_OBSS_PD_ATTR_SR_CTRL,
 			       params->he_spr_ctrl) ||
 		    ((params->he_spr_ctrl &
 		      SPATIAL_REUSE_NON_SRG_OFFSET_PRESENT) &&
+		     params->he_spr_non_srg_obss_pd_max_offset &&
 		     nla_put_u8(msg, NL80211_HE_OBSS_PD_ATTR_NON_SRG_MAX_OFFSET,
 				params->he_spr_non_srg_obss_pd_max_offset)))
 			goto fail;
 
 		if ((params->he_spr_ctrl &
 		     SPATIAL_REUSE_SRG_INFORMATION_PRESENT) &&
-		    (nla_put_u8(msg, NL80211_HE_OBSS_PD_ATTR_MIN_OFFSET,
-				params->he_spr_srg_obss_pd_min_offset) ||
-		     nla_put_u8(msg, NL80211_HE_OBSS_PD_ATTR_MAX_OFFSET,
-				params->he_spr_srg_obss_pd_max_offset) ||
+		    ((params->he_spr_srg_obss_pd_min_offset &&
+		      nla_put_u8(msg, NL80211_HE_OBSS_PD_ATTR_MIN_OFFSET,
+				params->he_spr_srg_obss_pd_min_offset)) ||
+		     (params->he_spr_srg_obss_pd_max_offset &&
+		      nla_put_u8(msg, NL80211_HE_OBSS_PD_ATTR_MAX_OFFSET,
+				params->he_spr_srg_obss_pd_max_offset)) ||
 		     nla_put(msg, NL80211_HE_OBSS_PD_ATTR_BSS_COLOR_BITMAP,
 			     sizeof(params->he_spr_bss_color_bitmap),
 			     params->he_spr_bss_color_bitmap) ||
@@ -6470,6 +6481,16 @@ static int wpa_driver_nl80211_sta_add(void *priv,
 			if (nla_put(msg, NL80211_ATTR_VHT_CAPABILITY,
 				    sizeof(*params->vht_capabilities),
 				    params->vht_capabilities))
+				goto fail;
+		}
+
+		if (params->he_capab) {
+			wpa_hexdump(MSG_DEBUG, "  * he_capabilities",
+				    (const u8 *) params->he_capab,
+				    params->he_capab_len);
+			if (nla_put(msg, NL80211_ATTR_HE_CAPABILITY,
+				    params->he_capab_len,
+				    params->he_capab))
 				goto fail;
 		}
 	}
@@ -7942,6 +7963,9 @@ static int nl80211_connect_ext(struct i802_bss *bss,
 					QCA_CONNECT_EXT_FEATURE_OKC_PMKID_IN_ASSOC);
 	}
 
+	wpa_printf(MSG_DEBUG, "- Roam status synchronization support");
+	connect_ext_feature_set(features, QCA_CONNECT_EXT_FEATURE_ROAM_STATUS);
+
 	if (nla_put(msg, QCA_WLAN_VENDOR_ATTR_CONNECT_EXT_FEATURES,
 		    sizeof(features), features))
 		goto fail;
@@ -8726,11 +8750,101 @@ static void get_sta_tid_stats(struct hostap_sta_driver_data *data,
 }
 
 
+/* Bit rate in kbps from an NL80211_STA_INFO_{TX,RX}_BITRATE attribute */
+static unsigned long nl80211_sta_info_bitrate(struct nlattr *attr)
+{
+	struct nlattr *rate[NL80211_RATE_INFO_MAX + 1];
+	static struct nla_policy rate_policy[NL80211_RATE_INFO_MAX + 1] = {
+		[NL80211_RATE_INFO_BITRATE] = { .type = NLA_U16 },
+		[NL80211_RATE_INFO_BITRATE32] = { .type = NLA_U32 },
+	};
+
+	if (!attr ||
+	    nla_parse_nested(rate, NL80211_RATE_INFO_MAX, attr, rate_policy))
+		return 0;
+	/* 100 kbps units */
+	if (rate[NL80211_RATE_INFO_BITRATE32])
+		return nla_get_u32(rate[NL80211_RATE_INFO_BITRATE32]) * 100UL;
+	if (rate[NL80211_RATE_INFO_BITRATE])
+		return nla_get_u16(rate[NL80211_RATE_INFO_BITRATE]) * 100UL;
+	return 0;
+}
+
+
+static int get_link_sta_stats(struct hostap_sta_driver_data *data,
+			      struct nlattr **tb,
+			      struct nla_policy *stats_policy)
+{
+	struct nlattr *link;
+	int rem;
+
+	nla_for_each_nested(link, tb[NL80211_ATTR_MLO_LINKS], rem) {
+		struct nlattr *stats[NL80211_STA_INFO_MAX + 1];
+		struct nlattr *link_attr[NL80211_ATTR_MAX + 1];
+		struct hostap_sta_link_driver_data *ld;
+		u8 link_id;
+
+		if (nla_parse_nested(link_attr, NL80211_ATTR_MAX, link,
+				     NULL) != 0)
+			continue;
+
+		if (!link_attr[NL80211_ATTR_MLO_LINK_ID] ||
+		    !link_attr[NL80211_ATTR_STA_INFO])
+			continue;
+
+		link_id = nla_get_u8(link_attr[NL80211_ATTR_MLO_LINK_ID]);
+		if (link_id >= MAX_NUM_MLD_LINKS)
+			continue;
+		if (nla_parse_nested(stats, NL80211_STA_INFO_MAX,
+				     link_attr[NL80211_ATTR_STA_INFO],
+				     stats_policy) != 0)
+			continue;
+
+		if (!stats[NL80211_STA_INFO_INACTIVE_TIME])
+			continue;
+
+		data->valid_links |= BIT(link_id);
+		data->link_inactive_msec[link_id] =
+			nla_get_u32(stats[NL80211_STA_INFO_INACTIVE_TIME]);
+
+		ld = &data->links[link_id];
+		if (stats[NL80211_STA_INFO_RX_PACKETS])
+			ld->rx_packets =
+				nla_get_u32(stats[NL80211_STA_INFO_RX_PACKETS]);
+		if (stats[NL80211_STA_INFO_TX_PACKETS])
+			ld->tx_packets =
+				nla_get_u32(stats[NL80211_STA_INFO_TX_PACKETS]);
+		if (stats[NL80211_STA_INFO_TX_RETRIES])
+			ld->tx_retry_count =
+				nla_get_u32(stats[NL80211_STA_INFO_TX_RETRIES]);
+		if (stats[NL80211_STA_INFO_TX_FAILED])
+			ld->tx_retry_failed =
+				nla_get_u32(stats[NL80211_STA_INFO_TX_FAILED]);
+		if (stats[NL80211_STA_INFO_SIGNAL])
+			ld->signal =
+				(s8) nla_get_u8(stats[NL80211_STA_INFO_SIGNAL]);
+		ld->current_tx_rate = nl80211_sta_info_bitrate(
+			stats[NL80211_STA_INFO_TX_BITRATE]);
+		ld->current_rx_rate = nl80211_sta_info_bitrate(
+			stats[NL80211_STA_INFO_RX_BITRATE]);
+	}
+
+	return 0;
+}
+
+
+struct get_sta_arg {
+	const u8 *addr;
+	struct hostap_sta_driver_data *data;
+	bool found;
+};
+
 static int get_sta_handler(struct nl_msg *msg, void *arg)
 {
 	struct nlattr *tb[NL80211_ATTR_MAX + 1];
 	struct genlmsghdr *gnlh = nlmsg_data(nlmsg_hdr(msg));
-	struct hostap_sta_driver_data *data = arg;
+	struct get_sta_arg *ctx = arg;
+	struct hostap_sta_driver_data *data = ctx->data;
 	struct nlattr *stats[NL80211_STA_INFO_MAX + 1];
 	static struct nla_policy stats_policy[NL80211_STA_INFO_MAX + 1] = {
 		[NL80211_STA_INFO_INACTIVE_TIME] = { .type = NLA_U32 },
@@ -8775,20 +8889,41 @@ static int get_sta_handler(struct nl_msg *msg, void *arg)
 		  genlmsg_attrlen(gnlh, 0), NULL);
 
 	/*
-	 * TODO: validate the interface and mac address!
-	 * Otherwise, there's a race condition as soon as
-	 * the kernel starts sending station notifications.
+	 * A kernel that does not filter a station dump by NL80211_ATTR_MAC
+	 * returns every station of the interface: use only the requested one.
 	 */
+	if (!tb[NL80211_ATTR_MAC] ||
+	    !ether_addr_equal(nla_data(tb[NL80211_ATTR_MAC]), ctx->addr))
+		return NL_SKIP;
+	ctx->found = true;
 
-	if (!tb[NL80211_ATTR_STA_INFO]) {
+	if (!tb[NL80211_ATTR_STA_INFO] && !tb[NL80211_ATTR_MLO_LINKS]) {
 		wpa_printf(MSG_DEBUG, "sta stats missing!");
 		return NL_SKIP;
 	}
-	if (nla_parse_nested(stats, NL80211_STA_INFO_MAX,
-			     tb[NL80211_ATTR_STA_INFO],
-			     stats_policy)) {
-		wpa_printf(MSG_DEBUG, "failed to parse nested attributes!");
+
+	/*
+	 * Parse only NL80211_ATTR_MLO_LINKS if that is set to fetch link level
+	 * statistics separately. If not set, proceed further with parsing
+	 * NL80211_ATTR_STA_INFO attribute.
+	 */
+	if (tb[NL80211_ATTR_MLO_LINKS]) {
+		if (get_link_sta_stats(data, tb, stats_policy)) {
+			wpa_printf(MSG_DEBUG,
+				   "nl80211: Failed to get link stats");
+			return NL_SKIP;
+		}
 		return NL_SKIP;
+	}
+
+	if (tb[NL80211_ATTR_STA_INFO]) {
+		if (nla_parse_nested(stats, NL80211_STA_INFO_MAX,
+				     tb[NL80211_ATTR_STA_INFO],
+				     stats_policy)) {
+			wpa_printf(MSG_DEBUG,
+				   "nl80211: Failed to parse nested attributes!");
+			return NL_SKIP;
+		}
 	}
 
 	if (stats[NL80211_STA_INFO_INACTIVE_TIME])
@@ -9006,18 +9141,21 @@ static int get_sta_handler(struct nl_msg *msg, void *arg)
 int nl80211_get_link_signal(struct i802_bss *bss, const u8 *bssid,
 			    struct hostap_sta_driver_data *data)
 {
+	struct get_sta_arg arg = { .addr = bssid, .data = data };
 	struct nl_msg *msg;
 
 	data->signal = -WPA_INVALID_NOISE;
 	data->current_tx_rate = 0;
 
-	if (!(msg = nl80211_bss_msg(bss, 0, NL80211_CMD_GET_STATION)) ||
-	    nla_put(msg, NL80211_ATTR_MAC, ETH_ALEN, bssid)) {
+	if (!(msg = nl80211_bss_msg(bss, NLM_F_DUMP,
+				    NL80211_CMD_GET_STATION)) ||
+	    nla_put(msg, NL80211_ATTR_MAC, ETH_ALEN, bssid) ||
+	    nla_put_flag(msg, NL80211_ATTR_STA_DUMP_LINK_STATS)) {
 		nlmsg_free(msg);
 		return -ENOBUFS;
 	}
 
-	return send_and_recv_resp(bss->drv, msg, get_sta_handler, data);
+	return send_and_recv_resp(bss->drv, msg, get_sta_handler, &arg);
 }
 
 
@@ -9025,15 +9163,34 @@ static int i802_read_sta_data(struct i802_bss *bss,
 			      struct hostap_sta_driver_data *data,
 			      const u8 *addr)
 {
+	struct get_sta_arg arg = { .addr = addr, .data = data };
 	struct nl_msg *msg;
+	int ret;
 
+	if (!(msg = nl80211_bss_msg(bss, NLM_F_DUMP,
+				    NL80211_CMD_GET_STATION)) ||
+	    nla_put(msg, NL80211_ATTR_MAC, ETH_ALEN, addr) ||
+	    nla_put_flag(msg, NL80211_ATTR_STA_DUMP_LINK_STATS)) {
+		nlmsg_free(msg);
+		return -ENOBUFS;
+	}
+
+	ret = send_and_recv_resp(bss->drv, msg, get_sta_handler, &arg);
+	if (ret || arg.found)
+		return ret;
+
+	/*
+	 * A dump that is not filtered by NL80211_ATTR_MAC (a kernel without
+	 * NL80211_ATTR_STA_DUMP_LINK_STATS) lists only the STAs of this
+	 * interface, not those bound to one of its AP_VLAN interfaces; a get
+	 * finds those too.
+	 */
 	if (!(msg = nl80211_bss_msg(bss, 0, NL80211_CMD_GET_STATION)) ||
 	    nla_put(msg, NL80211_ATTR_MAC, ETH_ALEN, addr)) {
 		nlmsg_free(msg);
 		return -ENOBUFS;
 	}
-
-	return send_and_recv_resp(bss->drv, msg, get_sta_handler, data);
+	return send_and_recv_resp(bss->drv, msg, get_sta_handler, &arg);
 }
 
 
@@ -9144,16 +9301,27 @@ static int i802_set_sta_vlan(struct i802_bss *bss, const u8 *addr,
 static int i802_get_inact_sec(void *priv, const u8 *addr)
 {
 	struct hostap_sta_driver_data data;
-	int ret;
+	int ret, i;
+	unsigned long inactive_time;
 
 	os_memset(&data, 0, sizeof(data));
 	data.inactive_msec = (unsigned long) -1;
 	ret = i802_read_sta_data(priv, &data, addr);
 	if (ret == -ENOENT)
 		return -ENOENT;
-	if (ret || data.inactive_msec == (unsigned long) -1)
+	if (ret)
 		return -1;
-	return data.inactive_msec / 1000;
+
+	inactive_time = data.inactive_msec;
+	for_each_link(data.valid_links, i) {
+		if (inactive_time > data.link_inactive_msec[i])
+			inactive_time = data.link_inactive_msec[i];
+	}
+
+	if (inactive_time == -1UL)
+		return -1;
+
+	return inactive_time / 1000;
 }
 
 
@@ -10427,10 +10595,17 @@ fail:
 }
 
 
-void nl80211_update_active_links(struct i802_bss *bss, int link_id)
+void nl80211_update_active_links(struct i802_bss *bss, int link_id,
+				 bool set_active_links)
 {
-	wpa_printf(MSG_DEBUG, "nl80211: Update link (ifindex=%d link_id=%u)",
-		   bss->ifindex, link_id);
+	wpa_printf(MSG_DEBUG, "nl80211: Update link (ifindex=%d link_id=%u %s)",
+		   bss->ifindex, link_id,
+		   set_active_links ? "START_AP" : "STOP_AP");
+
+	if (set_active_links) {
+		bss->active_links |= BIT(link_id);
+		return;
+	}
 
 	if (!(bss->active_links & BIT(link_id))) {
 		wpa_printf(MSG_DEBUG,
@@ -10471,7 +10646,7 @@ int nl80211_remove_link(struct i802_bss *bss, int link_id)
 
 	eloop_cancel_timeout(wpa_driver_nl80211_scan_timeout, drv, bss->ctx);
 	/* Clear the active links and set the flink */
-	nl80211_update_active_links(bss, link_id);
+	nl80211_update_active_links(bss, link_id, false);
 	bss->valid_links &= ~BIT(link_id);
 
 	if (bss->scan_link == link)
@@ -11357,22 +11532,26 @@ static int wpa_driver_nl80211_get_survey(void *priv, unsigned int freq)
 
 static void nl80211_set_rekey_info(void *priv, const u8 *kek, size_t kek_len,
 				   const u8 *kck, size_t kck_len,
-				   const u8 *replay_ctr)
+				   const u8 *replay_ctr, int key_mgmt)
 {
 	struct i802_bss *bss = priv;
 	struct wpa_driver_nl80211_data *drv = bss->drv;
 	struct nlattr *replay_nested;
 	struct nl_msg *msg;
 	int ret;
+	int akm;
 
 	if (!drv->set_rekey_offload)
 		return;
+
+	akm = wpa_akm_to_suite(key_mgmt);
 
 	wpa_printf(MSG_DEBUG, "nl80211: Set rekey offload");
 	if (!(msg = nl80211_bss_msg(bss, 0, NL80211_CMD_SET_REKEY_OFFLOAD)) ||
 	    !(replay_nested = nla_nest_start(msg, NL80211_ATTR_REKEY_DATA)) ||
 	    nla_put(msg, NL80211_REKEY_DATA_KEK, kek_len, kek) ||
 	    (kck_len && nla_put(msg, NL80211_REKEY_DATA_KCK, kck_len, kck)) ||
+	    (akm && nla_put_u32(msg, NL80211_REKEY_DATA_AKM, akm)) ||
 	    nla_put(msg, NL80211_REKEY_DATA_REPLAY_CTR, NL80211_REPLAY_CTR_LEN,
 		    replay_ctr)) {
 		nl80211_nlmsg_clear(msg);
@@ -11957,6 +12136,83 @@ static int driver_nl80211_read_sta_data(void *priv,
 
 	os_memset(data, 0, sizeof(*data));
 	return i802_read_sta_data(bss, data, addr);
+}
+
+
+struct nl80211_all_sta_data_req {
+	void (*cb)(void *ctx, const u8 *addr,
+		   const struct hostap_sta_driver_data *data);
+	void *ctx;
+	struct hostap_sta_driver_data data;
+	u8 addr[ETH_ALEN];
+	bool pending;
+};
+
+
+/*
+ * With NL80211_ATTR_STA_DUMP_LINK_STATS, the kernel follows the message of an
+ * MLD station with one message for each of its links, all for the same
+ * address. A station is thus complete only once the next one starts or the
+ * dump ends.
+ */
+static int get_all_sta_handler(struct nl_msg *msg, void *arg)
+{
+	struct nl80211_all_sta_data_req *req = arg;
+	struct get_sta_arg sta = { .addr = req->addr, .data = &req->data };
+	struct nlattr *tb[NL80211_ATTR_MAX + 1];
+	struct genlmsghdr *gnlh = nlmsg_data(nlmsg_hdr(msg));
+	const u8 *addr;
+
+	nla_parse(tb, NL80211_ATTR_MAX, genlmsg_attrdata(gnlh, 0),
+		  genlmsg_attrlen(gnlh, 0), NULL);
+	if (!tb[NL80211_ATTR_MAC] ||
+	    nla_len(tb[NL80211_ATTR_MAC]) != ETH_ALEN)
+		return NL_SKIP;
+	addr = nla_data(tb[NL80211_ATTR_MAC]);
+
+	if (req->pending && !ether_addr_equal(addr, req->addr)) {
+		req->cb(req->ctx, req->addr, &req->data);
+		req->pending = false;
+	}
+
+	if (!req->pending) {
+		os_memset(&req->data, 0, sizeof(req->data));
+		os_memcpy(req->addr, addr, ETH_ALEN);
+		req->pending = true;
+	}
+
+	return get_sta_handler(msg, &sta);
+}
+
+
+static int driver_nl80211_read_all_sta_data(
+	void *priv,
+	void (*cb)(void *ctx, const u8 *addr,
+		   const struct hostap_sta_driver_data *data),
+	void *ctx)
+{
+	struct i802_bss *bss = priv;
+	struct nl80211_all_sta_data_req req;
+	struct nl_msg *msg;
+	int ret;
+
+	os_memset(&req, 0, sizeof(req));
+	req.cb = cb;
+	req.ctx = ctx;
+
+	if (!(msg = nl80211_bss_msg(bss, NLM_F_DUMP,
+				    NL80211_CMD_GET_STATION)) ||
+	    nla_put_flag(msg, NL80211_ATTR_STA_DUMP_LINK_STATS)) {
+		nlmsg_free(msg);
+		return -ENOBUFS;
+	}
+
+	ret = send_and_recv_resp(bss->drv, msg, get_all_sta_handler, &req);
+	/* The last station of a failed dump may be missing link messages */
+	if (ret == 0 && req.pending)
+		cb(ctx, req.addr, &req.data);
+
+	return ret;
 }
 
 
@@ -15052,12 +15308,15 @@ static int nl80211_write_to_file(const char *name, unsigned int val)
 static int nl80211_configure_data_frame_filters(void *priv, u32 filter_flags)
 {
 	struct i802_bss *bss = priv;
+	struct wpa_driver_nl80211_data *drv = bss->drv;
 	char path[128];
 	int ret;
 
-	/* P2P/NAN-Device has no netdev that can (or should) be configured here
+	/* P2P/NAN-Device has no netdev that can (or should) be configured here.
+	 * Use the cached nlmode instead of NL80211_CMD_GET_INTERFACE to reduce
+	 * caller time.
 	 */
-	if (!nl80211_is_netdev_iftype(nl80211_get_ifmode(bss)))
+	if (!nl80211_is_netdev_iftype(drv->nlmode))
 		return 0;
 
 	wpa_printf(MSG_DEBUG, "nl80211: Data frame filter flags=0x%x",
@@ -15752,6 +16011,37 @@ wpa_driver_get_multi_hw_info(void *priv, unsigned int *num_multi_hws)
 
 #ifdef CONFIG_NAN
 
+static int nl80211_nan_register_beacons(struct i802_bss *bss)
+{
+	u16 type = (WLAN_FC_TYPE_MGMT << 2) | (WLAN_FC_STYPE_BEACON << 4);
+	struct nl_sock *handle;
+
+	if (bss->drv->nan_beacons_registered)
+		return 0;
+
+	if (!(bss->drv->capa.nan_capa.drv_flags &
+	      WPA_DRIVER_FLAGS_NAN_SUPPORT_USERSPACE_DE))
+		return 0;
+
+	if (!bss->nl_mgmt) {
+		wpa_printf(MSG_DEBUG,
+			   "nl80211: No mgmt frames handle for NAN beacons");
+		return -1;
+	}
+
+	handle = (void *) (((intptr_t) bss->nl_mgmt) ^ ELOOP_SOCKET_INVALID);
+
+	if (nl80211_register_frame(bss, handle, type, NULL, 0, false)) {
+		wpa_printf(MSG_INFO,
+			   "nl80211: Failed to subscribe to NAN beacons");
+		return -1;
+	}
+
+	bss->drv->nan_beacons_registered = 1;
+	return 0;
+}
+
+
 static int nl80211_nan_config(struct i802_bss *bss,
 			      struct wpa_driver_nl80211_data *drv,
 			      const struct nan_cluster_config *params,
@@ -15760,6 +16050,7 @@ static int nl80211_nan_config(struct i802_bss *bss,
 	struct nl_msg *msg;
 	struct nlattr *conf, *bands_conf, *band;
 	u32 bands = 0;
+	int ret;
 
 	if (params->dual_band > 1)
 		return -EINVAL;
@@ -15773,6 +16064,21 @@ static int nl80211_nan_config(struct i802_bss *bss,
 		} else {
 			wpa_printf(MSG_DEBUG,
 				   "nl80211: Driver doesn't support NAN dual band operation");
+			return -EINVAL;
+		}
+	}
+
+	if (params->instant_comm) {
+		if (!(drv->capa.nan_capa.drv_flags &
+		      WPA_DRIVER_FLAGS_NAN_SUPPORT_INSTANT_COMM)) {
+			wpa_printf(MSG_INFO,
+				   "nl80211: Driver doesn't support NAN instant communication");
+			return -EINVAL;
+		}
+
+		if (!params->discovery_beacon_interval) {
+			wpa_printf(MSG_INFO,
+				   "nl80211: NAN instant communication requires a discovery beacon interval");
 			return -EINVAL;
 		}
 	}
@@ -15820,6 +16126,10 @@ static int nl80211_nan_config(struct i802_bss *bss,
 	if (params->discovery_beacon_interval &&
 	    nla_put_u8(msg, NL80211_NAN_CONF_DISCOVERY_BEACON_INTERVAL,
 		       params->discovery_beacon_interval))
+		goto fail;
+
+	if (params->instant_comm &&
+	    nla_put_flag(msg, NL80211_NAN_CONF_INSTANT_COMM))
 		goto fail;
 
 	bands_conf = nla_nest_start(msg, NL80211_NAN_CONF_BAND_CONFIGS);
@@ -15881,7 +16191,33 @@ static int nl80211_nan_config(struct i802_bss *bss,
 
 	nla_nest_end(msg, conf);
 
-	return send_and_recv_resp(drv, msg, NULL, NULL);
+	ret = send_and_recv_resp(drv, msg, NULL, NULL);
+	if (ret < 0)
+		return ret;
+
+	/*
+	 * Beacon frames are needed to support service discovery when Instant
+	 * Communication is enabled.
+	 */
+	if (params->instant_comm && nl80211_nan_register_beacons(bss) < 0) {
+		wpa_printf(MSG_DEBUG,
+			   "nl80211: Failed to register NAN beacons");
+
+		/*
+		 * If this is the first time the kernel is configured, stop NAN.
+		 * Otherwise, the NAN operation would continue with Instant
+		 * communication enabled, but an error would be reported to the
+		 * caller.
+		 */
+		if (!drv->nan_started) {
+			drv->nan_started = 1;
+			nl80211_nan_stop(bss);
+		}
+
+		return -1;
+	}
+
+	return 0;
 fail:
 	nlmsg_free(msg);
 	return -1;
@@ -16327,6 +16663,7 @@ failed_stop:
 	nl80211_set_pr_dev(pd_bss, 0);
 failed:
 	nl80211_del_non_netdev(pd_bss);
+	nl80211_destroy_bss(pd_bss);
 	os_free(pd_bss);
 	return -1;
 }
@@ -16339,20 +16676,29 @@ static void nl80211_pd_stop(void *priv)
 {
 	struct i802_bss *bss = priv;
 	struct wpa_driver_nl80211_data *drv = bss->drv;
+	struct i802_bss *pd_bss = drv->pd_bss;
 
-	if (!drv->pd_bss)
+	if (!pd_bss)
 		return;
 
 	wpa_printf(MSG_DEBUG,
 		   "nl80211: Stopping PD wdev wdev_id=0x%llx addr=" MACSTR,
-		   (unsigned long long) drv->pd_bss->wdev_id,
-		   MAC2STR(drv->pd_bss->addr));
+		   (unsigned long long) pd_bss->wdev_id,
+		   MAC2STR(pd_bss->addr));
 
-	nl80211_set_pr_dev(drv->pd_bss, 0);
-	nl80211_destroy_bss(drv->pd_bss);
-	nl80211_del_non_netdev(drv->pd_bss);
-	os_free(drv->pd_bss);
+	/*
+	 * Detach the PD BSS from the driver first so that no event or command
+	 * routing path (nl80211_get_event_bss(), send_mlme(), set_key(),
+	 * start_peer_measurement()) can pick it up while it is being torn
+	 * down.
+	 */
 	drv->pd_bss = NULL;
+
+	nl80211_mgmt_unsubscribe(pd_bss, "PD wdev stop");
+	nl80211_set_pr_dev(pd_bss, 0);
+	nl80211_del_non_netdev(pd_bss);
+	nl80211_destroy_bss(pd_bss);
+	os_free(pd_bss);
 }
 
 
@@ -16760,6 +17106,7 @@ const struct wpa_driver_ops wpa_driver_nl80211_ops = {
 	.sta_deauth = i802_sta_deauth,
 	.sta_disassoc = i802_sta_disassoc,
 	.read_sta_data = driver_nl80211_read_sta_data,
+	.read_all_sta_data = driver_nl80211_read_all_sta_data,
 	.set_freq = i802_set_freq,
 	.send_action = driver_nl80211_send_action,
 	.send_action_cancel_wait = wpa_driver_nl80211_send_action_cancel_wait,

@@ -29,7 +29,7 @@
 
 static const char *const wpa_cli_version =
 "wpa_cli v" VERSION_STR "\n"
-"Copyright (c) 2004-2024, Jouni Malinen <j@w1.fi> and contributors";
+"Copyright (c) 2004-2026, Jouni Malinen <j@w1.fi> and contributors";
 
 #define VENDOR_ELEM_FRAME_ID \
 	"  0: Probe Req (P2P), 1: Probe Resp (P2P) , 2: Probe Resp (GO), " \
@@ -1457,7 +1457,7 @@ static const char *network_fields[] = {
 	"pcsc", "pin", "engine_id", "key_id", "cert_id", "ca_cert_id",
 	"pin2", "engine2_id", "key2_id", "cert2_id", "ca_cert2_id",
 	"engine", "engine2", "eapol_flags", "sim_num",
-	"openssl_ciphers", "erp",
+	"openssl_ciphers", "openssl_ecdh_curves", "openssl_sigalgs", "erp",
 #endif /* IEEE8021X_EAPOL */
 	"wep_key0", "wep_key1", "wep_key2", "wep_key3",
 	"wep_tx_keyidx", "priority",
@@ -3498,6 +3498,13 @@ static int wpa_cli_cmd_nan_pair_abort(struct wpa_ctrl *ctrl, int argc,
 	return wpa_cli_cmd(ctrl, "NAN_PAIR_ABORT", 1, argc, argv);
 }
 
+
+static int wpa_cli_cmd_nan_send_nik(struct wpa_ctrl *ctrl, int argc,
+				    char *argv[])
+{
+	return wpa_cli_cmd(ctrl, "NAN_SEND_NIK", 1, argc, argv);
+}
+
 #endif /* CONFIG_PASN */
 
 #endif /* CONFIG_NAN */
@@ -4323,6 +4330,9 @@ static const struct wpa_cli_cmd wpa_cli_commands[] = {
 	{ "nan_pair_abort", wpa_cli_cmd_nan_pair_abort, NULL,
 	  cli_cmd_flag_none,
 	  " = <peer_mac> = Abort NAN pairing with peer" },
+	{ "nan_send_nik", wpa_cli_cmd_nan_send_nik, NULL,
+	  cli_cmd_flag_none,
+	  " = <peer_mac> = Send deferred NAN NIK follow-up to peer" },
 #endif /* CONFIG_PASN */
 #endif /* CONFIG_NAN */
 	{ "new_random_mac_address", wpa_cli_cmd_generate_new_mac, NULL,

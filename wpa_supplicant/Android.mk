@@ -310,6 +310,7 @@ OBJS += src/nan/nan_ndl.c
 OBJS += src/nan/nan_crypto.c
 OBJS += src/nan/nan_sec.c
 OBJS += src/nan/nan_bootstrap.c
+OBJS += src/nan/nan_cm.c
 ifdef CONFIG_PASN
 OBJS += src/nan/nan_pairing.c
 endif
@@ -407,6 +408,17 @@ ifdef CONFIG_WIFI_DISPLAY
 L_CFLAGS += -DCONFIG_WIFI_DISPLAY
 OBJS += wifi_display.c
 endif
+endif
+
+ifdef CONFIG_PQC
+CONFIG_IEEE8021X_AUTH=y
+CONFIG_PMKSA_PRIVACY=y
+CONFIG_ENC_ASSOC=y
+L_CFLAGS += -DCONFIG_PQC
+NEED_HMAC_SHA384_KDF=y
+NEED_HMAC_SHA512_KDF=y
+NEED_SHA384=y
+NEED_SHA512=y
 endif
 
 ifdef CONFIG_PMKSA_PRIVACY

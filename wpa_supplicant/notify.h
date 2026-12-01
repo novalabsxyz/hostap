@@ -19,6 +19,7 @@ struct wpa_cred;
 struct rsn_pmksa_cache_entry;
 enum nan_de_reason;
 enum nan_service_protocol_type;
+enum nan_cm_sa;
 struct nan_discovery_result;
 struct pr_device;
 
@@ -228,7 +229,11 @@ void wpas_notify_pr_device_found(struct wpa_supplicant *wpa_s,
 				 const struct pr_device *dev);
 void wpas_notify_nan_bootstrap_request(struct wpa_supplicant *wpa_s,
 				       const u8 *peer_addr, u16 pbm,
-				       int handle, u8 requestor_instance_id);
+				       int handle, u8 requestor_instance_id,
+				       const char *locale,
+				       const char *vendor_name,
+				       const char *model_name,
+				       const char *pairing_name);
 void wpas_notify_nan_bootstrap_success(struct wpa_supplicant *wpa_s,
 				       const u8 *peer_addr, u16 pbm,
 				       int handle, u8 requestor_instance_id);
@@ -240,6 +245,9 @@ void wpas_notify_nan_pairing_request(struct wpa_supplicant *wpa_s,
 				     const u8 *peer_nmi, u8 csid,
 				     u8 instance_id, int key_mgmt,
 				     bool verify);
+void wpas_notify_nan_pkr_update(struct wpa_supplicant *wpa_s,
+				const u8 *peer_nmi, const u8 *iik,
+				bool revoked);
 void wpas_notify_nan_ndp_request(struct wpa_supplicant *wpa_s,
 				 const u8 *peer_nmi, const u8 *init_ndi,
 				 u32 ndp_id, u8 publish_inst_id,
@@ -261,13 +269,24 @@ void wpas_notify_nan_ndp_disconnected(struct wpa_supplicant *wpa_s,
 				      bool failure);
 void wpas_notify_nan_cluster_join(struct wpa_supplicant *wpa_s,
 				  const u8 *cluster_id, bool new_cluster);
+void wpas_notify_nan_cm_terminated(struct wpa_supplicant *wpa_s,
+				   const u8 *peer_nmi, enum nan_cm_sa type,
+				   const u8 *init_ndi, const u8 *resp_ndi,
+				   bool locally_generated);
+void wpas_notify_nan_cm_nd_tk_rekeyed(struct wpa_supplicant *wpa_s,
+				      const u8 *peer_nmi, u8 ndp_id,
+				      const u8 *init_ndi, const u8 *resp_ndi);
 void wpas_notify_nan_schedule_changed(struct wpa_supplicant *wpa_s,
 				      const u8 *peer_nmi);
 void wpas_notify_nan_sched_update_done(struct wpa_supplicant *wpa_s,
 				       bool success);
 void wpas_notify_nan_pairing_status(struct wpa_supplicant *wpa_s,
 				    const u8 *peer_addr, int akmp, int cipher,
-				    u16 status, const u8 *nd_pmk);
+				    u16 status, const u8 *nd_pmk,
+				    const char *psi_locale,
+				    const char *psi_vendor_name,
+				    const char *psi_model_name,
+				    const char *psi_pairing_name);
 void wpas_notify_nan_chan_evacuation(struct wpa_supplicant *wpa_s,
 				     u8 map_id, int freq);
 void wpas_notify_nan_stopped(struct wpa_supplicant *wpa_s);

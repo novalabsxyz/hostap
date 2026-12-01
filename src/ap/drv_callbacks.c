@@ -327,6 +327,7 @@ int hostapd_notif_assoc(struct hostapd_data *hapd, const u8 *addr,
 	size_t ielen;
 	u8 buf[sizeof(struct ieee80211_mgmt) + 1024];
 	u8 *p = buf;
+	u8 *end = p + sizeof(buf);
 	u16 reason = WLAN_REASON_UNSPECIFIED;
 	int status = WLAN_STATUS_SUCCESS;
 	const u8 *p2p_dev_addr = NULL;
@@ -425,7 +426,7 @@ int hostapd_notif_assoc(struct hostapd_data *hapd, const u8 *addr,
 
 	if (hapd->conf->wpa && check_sa_query_need(hapd, sta)) {
 		status = WLAN_STATUS_ASSOC_REJECTED_TEMPORARILY;
-		p = hostapd_eid_assoc_comeback_time(hapd, sta, p);
+		p = hostapd_eid_assoc_comeback_time(hapd, sta, p, end);
 		hostapd_sta_assoc(hapd, addr, reassoc, status, buf, p - buf);
 
 		return 0;
@@ -650,7 +651,7 @@ int hostapd_notif_assoc(struct hostapd_data *hapd, const u8 *addr,
 					  elems.rsnxe ? elems.rsnxe_len + 2 : 0,
 					  elems.mdie, elems.mdie_len,
 					  elems.owe_dh, elems.owe_dh_len, NULL,
-					  ap_sta_is_mld(hapd, sta));
+					  ap_sta_is_mld(hapd, sta), NULL);
 		reason = WLAN_REASON_INVALID_IE;
 		status = WLAN_STATUS_INVALID_ELEMENT;
 		switch (res) {
@@ -746,12 +747,18 @@ int hostapd_notif_assoc(struct hostapd_data *hapd, const u8 *addr,
 		    sta->sae && !sta->sae->h2e &&
 		    ieee802_11_rsnx_capab_len(elems.rsnxe, elems.rsnxe_len,
 					      WLAN_RSNX_CAPAB_SAE_H2E)) {
-			wpa_printf(MSG_INFO, "SAE: " MACSTR
-				   " indicates support for SAE H2E, but did not use it",
-				   MAC2STR(sta->addr));
-			status = WLAN_STATUS_UNSPECIFIED_FAILURE;
-			reason = WLAN_REASON_UNSPECIFIED;
-			goto fail;
+			if (hapd->conf->sae_accept_h2e_without_use) {
+				wpa_printf(MSG_INFO, "SAE: " MACSTR
+					   " indicates support for SAE H2E, but did not use it - accepting due to sae_accept_h2e_without_use",
+					   MAC2STR(sta->addr));
+			} else {
+				wpa_printf(MSG_INFO, "SAE: " MACSTR
+					   " indicates support for SAE H2E, but did not use it",
+					   MAC2STR(sta->addr));
+				status = WLAN_STATUS_UNSPECIFIED_FAILURE;
+				reason = WLAN_REASON_UNSPECIFIED;
+				goto fail;
+			}
 		}
 #endif /* CONFIG_SAE */
 
@@ -1833,7 +1840,7 @@ static void hostapd_action_rx(struct hostapd_data *hapd,
 	}
 #endif /* CONFIG_DPP */
 #ifdef CONFIG_NAN_USD
-	if (mgmt->u.action.category == WLAN_ACTION_PUBLIC && plen >= 5 &&
+	if (mgmt->u.action.category == WLAN_ACTION_PUBLIC && plen >= 6 &&
 	    mgmt->u.action.u.vs_public_action.action ==
 	    WLAN_PA_VENDOR_SPECIFIC &&
 	    WPA_GET_BE24(mgmt->u.action.u.vs_public_action.oui) ==

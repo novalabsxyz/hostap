@@ -419,7 +419,8 @@ static int eap_ttls_phase2_request_eap_method(struct eap_sm *sm,
 
 	if (data->tnc_started) {
 		if (data->phase2_eap_type.vendor != EAP_VENDOR_IETF ||
-		    data->phase2_eap_type.method == EAP_TYPE_TNC) {
+		    data->phase2_eap_type.method == EAP_TYPE_TNC ||
+		    vendor != EAP_VENDOR_IETF || method != EAP_TYPE_TNC) {
 			wpa_printf(MSG_DEBUG, "EAP-TTLS: Unexpected EAP "
 				   "type %d for TNC", method);
 			return -1;
@@ -972,6 +973,13 @@ static int eap_ttls_parse_avp(u8 *pos, size_t left,
 	u32 avp_code, avp_length, vendor_id = 0;
 	u8 avp_flags, *dpos;
 	size_t dlen;
+
+	if (left < sizeof(*avp)) {
+		wpa_printf(MSG_WARNING,
+			   "EAP-TTLS: Truncated AVP (left=%zu < %zu)",
+			   left, sizeof(*avp));
+		return -1;
+	}
 
 	avp = (struct ttls_avp *) pos;
 	avp_code = be_to_host32(avp->avp_code);

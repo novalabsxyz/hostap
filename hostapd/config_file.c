@@ -23,6 +23,7 @@
 #include "radius/radius_client.h"
 #include "ap/wpa_auth.h"
 #include "ap/ap_config.h"
+#include "ap/wifi_stats.h"
 #include "config_file.h"
 
 
@@ -734,12 +735,11 @@ static int hostapd_config_parse_key_mgmt(int line, const char *value)
 	}
 
 	os_free(buf);
-	if (val == 0) {
-		wpa_printf(MSG_ERROR, "Line %d: no key_mgmt values "
-			   "configured.", line);
-		return -1;
-	}
 
+	/*
+	 * An empty list is allowed so that the AKM can be taken solely from
+	 * the configured security profiles.
+	 */
 	return val;
 }
 
@@ -833,7 +833,7 @@ static int hostapd_parse_chanlist(struct hostapd_config *conf, char *val)
 }
 
 
-static int hostapd_parse_intlist(int **int_list, char *val)
+static int hostapd_parse_intlist_helper(int **int_list, char *val, int delim)
 {
 	int *list;
 	int count;
@@ -865,10 +865,25 @@ static int hostapd_parse_intlist(int **int_list, char *val)
 			break;
 		pos = end + 1;
 	}
-	list[count] = 0;
+	list[count] = delim;
 
 	*int_list = list;
 	return 0;
+}
+
+
+static int hostapd_parse_intlist(int **int_list, char *val)
+{
+	return hostapd_parse_intlist_helper(int_list, val, 0);
+}
+
+
+
+/* Like hostapd_parse_intlist but uses -1 as the list terminator so that 0
+ * remains a valid entry. */
+static int hostapd_parse_intlist_neg1(int **int_list, char *val)
+{
+	return hostapd_parse_intlist_helper(int_list, val, -1);
 }
 
 
@@ -1281,6 +1296,140 @@ static int hostapd_parse_he_srg_bitmap(u8 *bitmap, char *val)
 	return 0;
 }
 
+
+#ifdef CONFIG_AFC
+
+static int hostapd_afc_parse_cert_ids(struct hostapd_config *conf, char *pos)
+{
+	struct afc_cert_id *c = NULL, *tmp;
+	unsigned int i, count = 0;
+
+	while (pos && pos[0]) {
+		char *p;
+
+		tmp = os_realloc_array(c, count + 1, sizeof(*c));
+		if (!tmp)
+			goto error;
+		c = tmp;
+
+		i = count;
+		count++;
+		os_memset(&c[i], 0, sizeof(struct afc_cert_id));
+
+		p = os_strchr(pos, ':');
+		if (!p)
+			goto error;
+
+		*p++ = '\0';
+		if (!p || !p[0])
+			goto error;
+
+		c[i].ruleset = os_strdup(pos);
+		if (!c[i].ruleset)
+			goto error;
+
+		pos = p;
+		p = os_strchr(pos, ',');
+		if (p)
+			*p++ = '\0';
+
+		c[i].id = os_strdup(pos);
+		if (!c[i].id)
+			goto error;
+
+		pos = p;
+	}
+
+	hostapd_config_free_afc_cert_ids(conf);
+
+	conf->afc.n_cert_ids = count;
+	conf->afc.cert_ids = c;
+
+	return 0;
+
+error:
+	for (i = 0; i < count; i++) {
+		os_free(c[i].ruleset);
+		os_free(c[i].id);
+	}
+	os_free(c);
+
+	return -ENOMEM;
+}
+
+
+static int hostapd_afc_parse_position_data(struct afc_linear_polygon **data,
+					   unsigned int *n_linear_polygon_data,
+					   char *pos)
+{
+	struct afc_linear_polygon *d = NULL, *tmp;
+	unsigned int count = 0;
+
+	while (pos && pos[0]) {
+		char *p, *end;
+
+		tmp = os_realloc_array(d, count + 1, sizeof(*d));
+		if (!tmp)
+			goto error;
+		d = tmp;
+
+		p = os_strchr(pos, ':');
+		if (!p)
+			goto error;
+
+		*p++ = '\0';
+		if (!p || !p[0])
+			goto error;
+
+		d[count].longitude = strtod(pos, &end);
+		if (*end)
+			goto error;
+
+		pos = p;
+		p = os_strchr(pos, ',');
+		if (p)
+			*p++ = '\0';
+
+		d[count].latitude = strtod(pos, &end);
+		if (*end)
+			goto error;
+
+		pos = p;
+		count++;
+	}
+
+	os_free(*data);
+	*n_linear_polygon_data = count;
+	*data = d;
+
+	return 0;
+
+error:
+	os_free(d);
+	return -ENOMEM;
+}
+
+
+static int hostapd_afc_parse_op_class(struct hostapd_config *conf, char *pos)
+{
+	os_free(conf->afc.op_class);
+	conf->afc.op_class = NULL;
+
+	while (pos && pos[0]) {
+		char *p;
+
+		p = os_strchr(pos, ',');
+		if (p)
+			*p++ = '\0';
+
+		int_array_add_unique(&conf->afc.op_class, atoi(pos));
+		pos = p;
+	}
+
+	return 0;
+}
+
+#endif /* CONFIG_AFC */
 #endif /* CONFIG_IEEE80211AX */
 
 
@@ -2371,6 +2520,107 @@ static int hostapd_config_fill(struct hostapd_config *conf,
 	} else if (os_strcmp(buf, "config_id") == 0) {
 		os_free(bss->config_id);
 		bss->config_id = os_strdup(pos);
+#ifdef CONFIG_WIFI_STATS
+	} else if (os_strcmp(buf, "wifi_stats_interval") == 0) {
+		char *end;
+		long int val = strtol(pos, &end, 10);
+
+		if (end == pos || *end ||
+		    val < WIFI_STATS_MIN_INTERVAL ||
+		    val > WIFI_STATS_MAX_INTERVAL) {
+			wpa_printf(MSG_ERROR,
+				   "Line %d: Invalid wifi_stats_interval '%s' (must be %d-%d)",
+				   line, pos, WIFI_STATS_MIN_INTERVAL,
+				   WIFI_STATS_MAX_INTERVAL);
+			return 1;
+		}
+		conf->wifi_stats_interval = (unsigned int) val;
+	} else if (os_strcmp(buf, "wifi_stats_wba_window") == 0) {
+		char *end;
+		long int val = strtol(pos, &end, 10);
+
+		if (end == pos || *end ||
+		    val < WIFI_STATS_MIN_WINDOW ||
+		    val > WIFI_STATS_MAX_WINDOW) {
+			wpa_printf(MSG_ERROR,
+				   "Line %d: Invalid wifi_stats_wba_window '%s' (must be %d-%d seconds)",
+				   line, pos, WIFI_STATS_MIN_WINDOW,
+				   WIFI_STATS_MAX_WINDOW);
+			return 1;
+		}
+		conf->wifi_stats_wba_window = (unsigned int) val;
+	} else if (os_strcmp(buf, "wifi_stats_span") == 0) {
+		enum wifi_stats_span_mode mode =
+			wifi_stats_span_mode_from_str(pos);
+
+		if (mode >= WIFI_STATS_SPAN_COUNT) {
+			wpa_printf(MSG_ERROR,
+				   "Line %d: Invalid wifi_stats_span '%s' (must be report or window)",
+				   line, pos);
+			return 1;
+		}
+		conf->wifi_stats_span = mode;
+	} else if (os_strcmp(buf, "wifi_stats_ewma_weight") == 0) {
+		char *end;
+		long int val = strtol(pos, &end, 10);
+
+		if (end == pos || *end ||
+		    val < WIFI_STATS_MIN_EWMA_WEIGHT ||
+		    val > WIFI_STATS_MAX_EWMA_WEIGHT) {
+			wpa_printf(MSG_ERROR,
+				   "Line %d: Invalid wifi_stats_ewma_weight '%s' (must be %d-%d)",
+				   line, pos, WIFI_STATS_MIN_EWMA_WEIGHT,
+				   WIFI_STATS_MAX_EWMA_WEIGHT);
+			return 1;
+		}
+		conf->wifi_stats_ewma_weight = (unsigned int) val;
+	} else if (os_strcmp(buf, "wifi_stats_wba_enabled") == 0) {
+		char *end;
+		long int val = strtol(pos, &end, 10);
+
+		if (end == pos || *end ||
+		    (val != 0 && val != 1)) {
+			wpa_printf(MSG_ERROR,
+				   "Line %d: Invalid wifi_stats_wba_enabled '%s' (must be 0 or 1)",
+				   line, pos);
+			return 1;
+		}
+		conf->wifi_stats_wba_enabled = val;
+	} else if (os_strncmp(buf, "wifi_stats_metric_", 18) == 0) {
+		const char *metric_name = buf + 18;
+		enum wifi_stats_metric_type metric_idx;
+		enum wifi_stats_agg_type algorithm;
+
+		metric_idx = wifi_stats_metric_type_from_str(metric_name);
+		if (metric_idx >= WIFI_STATS_METRIC_COUNT) {
+			wpa_printf(MSG_ERROR,
+				   "Line %d: Unknown wifi_stats metric '%s'",
+				   line, metric_name);
+			return 1;
+		}
+
+		algorithm = wifi_stats_agg_type_from_str(pos);
+		if (algorithm >= WIFI_STATS_AGG_COUNT) {
+			wpa_printf(MSG_ERROR,
+				   "Line %d: Unknown algorithm '%s'",
+				   line, pos);
+			return 1;
+		}
+
+		if (!wifi_stats_algorithm_valid(metric_idx, algorithm)) {
+			wpa_printf(MSG_ERROR,
+				   "Line %d: Algorithm '%s' is not valid for wifi_stats metric '%s'",
+				   line, pos, metric_name);
+			return 1;
+		}
+
+		conf->wifi_stats_metrics[metric_idx].configured = true;
+		conf->wifi_stats_metrics[metric_idx].algorithm = algorithm;
+
+		wpa_printf(MSG_DEBUG,
+			   "wifi_stats: Configured metric=%s algorithm=%s",
+			   metric_name, pos);
+#endif /* CONFIG_WIFI_STATS */
 	} else if (os_strcmp(buf, "country_code") == 0) {
 		if (pos[0] < 'A' || pos[0] > 'Z' ||
 		    pos[1] < 'A' || pos[1] > 'Z') {
@@ -2452,6 +2702,17 @@ static int hostapd_config_fill(struct hostapd_config *conf,
 		bss->crl_reload_interval = atoi(pos);
 	} else if (os_strcmp(buf, "tls_session_lifetime") == 0) {
 		bss->tls_session_lifetime = atoi(pos);
+	} else if (os_strcmp(buf, "eap_peap_crypto_binding") == 0) {
+		char *end;
+		long int val = strtol(pos, &end, 10);
+
+		if (end == pos || *end || val < 0 || val > 2) {
+			wpa_printf(MSG_ERROR,
+				   "Line %d: invalid eap_peap_crypto_binding '%s'",
+				   line, pos);
+			return 1;
+		}
+		bss->eap_peap_crypto_binding = val;
 	} else if (os_strcmp(buf, "tls_flags") == 0) {
 		bss->tls_flags = parse_tls_flags(pos);
 	} else if (os_strcmp(buf, "max_auth_rounds") == 0) {
@@ -2473,8 +2734,19 @@ static int hostapd_config_fill(struct hostapd_config *conf,
 	} else if (os_strcmp(buf, "openssl_ecdh_curves") == 0) {
 		os_free(bss->openssl_ecdh_curves);
 		bss->openssl_ecdh_curves = os_strdup(pos);
+	} else if (os_strcmp(buf, "openssl_sigalgs") == 0) {
+		os_free(bss->openssl_sigalgs);
+		bss->openssl_sigalgs = os_strdup(pos);
 	} else if (os_strcmp(buf, "fragment_size") == 0) {
-		bss->fragment_size = atoi(pos);
+		int val = atoi(pos);
+
+		if (val < 0 || val > 65535) {
+			wpa_printf(MSG_ERROR,
+				   "Line %d: Invalid fragment_size value",
+				   line);
+			return 1;
+		}
+		bss->fragment_size = val;
 #ifdef EAP_SERVER_FAST
 	} else if (os_strcmp(buf, "pac_opaque_encr_key") == 0) {
 		os_free(bss->pac_opaque_encr_key);
@@ -3055,6 +3327,13 @@ static int hostapd_config_fill(struct hostapd_config *conf,
 	} else if (os_strcmp(buf, "peerkey") == 0) {
 		wpa_printf(MSG_INFO,
 			   "Line %d: Obsolete peerkey parameter ignored", line);
+	} else if (os_strcmp(buf, "security_profiles") == 0) {
+		if (hostapd_parse_intlist_neg1(&bss->security_profiles, pos)) {
+			wpa_printf(MSG_ERROR,
+				   "Line %d: Invalid security_profiles value '%s'",
+				   line, pos);
+			return 1;
+		}
 #ifdef CONFIG_IEEE80211R_AP
 	} else if (os_strcmp(buf, "mobility_domain") == 0) {
 		if (os_strlen(pos) != 2 * MOBILITY_DOMAIN_ID_LEN ||
@@ -3467,11 +3746,12 @@ static int hostapd_config_fill(struct hostapd_config *conf,
 		bss->wmm_uapsd = atoi(pos);
 	} else if (os_strncmp(buf, "wme_ac_", 7) == 0 ||
 		   os_strncmp(buf, "wmm_ac_", 7) == 0) {
-		if (hostapd_config_wmm_ac(conf->wmm_ac_params, buf, pos)) {
+		if (hostapd_config_wmm_ac(bss->wmm_ac_params, buf, pos)) {
 			wpa_printf(MSG_ERROR, "Line %d: invalid WMM ac item",
 				   line);
 			return 1;
 		}
+		bss->wmm_override = true;
 	} else if (os_strcmp(buf, "bss") == 0) {
 		if (hostapd_config_bss(conf, pos)) {
 			wpa_printf(MSG_ERROR, "Line %d: invalid bss item",
@@ -3740,6 +4020,89 @@ static int hostapd_config_fill(struct hostapd_config *conf,
 			return 1;
 		}
 		bss->unsol_bcast_probe_resp_interval = val;
+#ifdef CONFIG_AFC
+	} else if (os_strcmp(buf, "afcd_sock") == 0) {
+		os_free(conf->afc.socket);
+		conf->afc.socket = os_strdup(pos);
+	} else if (os_strcmp(buf, "afc_request_version") == 0) {
+		os_free(conf->afc.request.version);
+		conf->afc.request.version = os_strdup((pos));
+	} else if (os_strcmp(buf, "afc_serial_number") == 0) {
+		os_free(conf->afc.request.sn);
+		conf->afc.request.sn = os_strdup((pos));
+	} else if (os_strcmp(buf, "afc_cert_ids") == 0) {
+		if (hostapd_afc_parse_cert_ids(conf, pos)) {
+			wpa_printf(MSG_ERROR, "Line %d: invalid afc_cert_ids",
+				   line);
+			return 1;
+		}
+	} else if (os_strcmp(buf, "afc_location_type") == 0) {
+		conf->afc.location.type = atoi(pos);
+		if (conf->afc.location.type != AFC_ELLIPSE &&
+		    conf->afc.location.type != AFC_LINEAR_POLYGON &&
+		    conf->afc.location.type != AFC_RADIAL_POLYGON) {
+			wpa_printf(MSG_ERROR,
+				   "Line %d: invalid afc_location_type value",
+				   line);
+			return 1;
+		}
+	} else if (os_strcmp(buf, "afc_linear_polygon") == 0) {
+		if (hostapd_afc_parse_position_data(
+			    &conf->afc.location.linear_polygon_data,
+			    &conf->afc.location.n_linear_polygon_data,
+			    pos)) {
+			wpa_printf(MSG_ERROR,
+				   "Line %d: invalid afc_linear_polygon",
+				   line);
+			return 1;
+		}
+	} else if (os_strcmp(buf, "afc_radial_polygon") == 0) {
+		if (hostapd_afc_parse_position_data(
+			    (struct afc_linear_polygon **)
+			    &conf->afc.location.radial_polygon_data,
+			    &conf->afc.location.n_radial_polygon_data,
+			    pos)) {
+			wpa_printf(MSG_ERROR,
+				   "Line %d: invalid afc_radial_polygon",
+				   line);
+			return 1;
+		}
+	} else if (os_strcmp(buf, "afc_major_axis") == 0) {
+		conf->afc.location.major_axis = atoi(pos);
+	} else if (os_strcmp(buf, "afc_minor_axis") == 0) {
+		conf->afc.location.minor_axis = atoi(pos);
+	} else if (os_strcmp(buf, "afc_orientation") == 0) {
+		conf->afc.location.orientation = atoi(pos);
+	} else if (os_strcmp(buf, "afc_height") == 0) {
+		char *end;
+
+		conf->afc.location.height = strtod(pos, &end);
+		if (*end) {
+			wpa_printf(MSG_ERROR,
+				   "Line %d: invalid afc_height value",
+				   line);
+			return 1;
+		}
+	} else if (os_strcmp(buf, "afc_height_type") == 0) {
+		os_free(conf->afc.location.height_type);
+		conf->afc.location.height_type = os_strdup(pos);
+	} else if (os_strcmp(buf, "afc_vertical_tolerance") == 0) {
+		conf->afc.location.vertical_tolerance = atoi(pos);
+	} else if (os_strcmp(buf, "afc_min_power") == 0) {
+		conf->afc.min_power = atoi(pos);
+	} else if (os_strcmp(buf, "afc_freq_range") == 0) {
+		if (freq_range_list_parse(&conf->afc.freqs, pos)) {
+			wpa_printf(MSG_ERROR, "Line %d: invalid afc_freq_range",
+				   line);
+			return 1;
+		}
+	} else if (os_strcmp(buf, "afc_op_class") == 0) {
+		if (hostapd_afc_parse_op_class(conf, pos)) {
+			wpa_printf(MSG_ERROR, "Line %d: invalid afc_op_class",
+				   line);
+			return 1;
+		}
+#endif /* CONFIG_AFC */
 	} else if (os_strcmp(buf, "mbssid") == 0) {
 		int mbssid = atoi(pos);
 		if (mbssid < 0 || mbssid > ENHANCED_MBSSID_ENABLED) {
@@ -4010,6 +4373,8 @@ static int hostapd_config_fill(struct hostapd_config *conf,
 		bss->wnm_sleep_mode_no_keys = atoi(pos);
 	} else if (os_strcmp(buf, "bss_transition") == 0) {
 		bss->bss_transition = atoi(pos);
+	} else if (os_strcmp(buf, "ssid_list_activated") == 0) {
+		bss->ssid_list_activated = atoi(pos);
 #endif /* CONFIG_WNM_AP */
 #ifdef CONFIG_INTERWORKING
 	} else if (os_strcmp(buf, "interworking") == 0) {
@@ -4312,6 +4677,10 @@ static int hostapd_config_fill(struct hostapd_config *conf,
 		if (!get_hexstream(pos, &bss->rsnxoe_override,
 				   "rsnxoe_override", line))
 			return 1;
+	} else if (os_strcmp(buf, "security_profile_override") == 0) {
+		if (!get_hexstream(pos, &bss->security_profile_override,
+				   "security_profile_override", line))
+			return 1;
 	} else if (os_strcmp(buf, "sae_reflection_attack") == 0) {
 		bss->sae_reflection_attack = atoi(pos);
 	} else if (os_strcmp(buf, "sae_commit_status") == 0) {
@@ -4343,6 +4712,12 @@ static int hostapd_config_fill(struct hostapd_config *conf,
 		bss->igtk_rsc_override = wpabuf_parse_bin(pos);
 	} else if (os_strcmp(buf, "no_beacon_rsnxe") == 0) {
 		bss->no_beacon_rsnxe = atoi(pos);
+	} else if (os_strcmp(buf, "rsnxe_capab_mask") == 0) {
+		/* Value is the bits to suppress (complement form):
+		 * rsnxe_capab_mask=20 suppresses SAE-H2E (bit 5 = 0x20).
+		 * Internally stored as the allow-mask (~value).
+		 */
+		bss->rsnxe_capab_mask = (~strtoull(pos, NULL, 16)) | 0x0f ;
 	} else if (os_strcmp(buf, "skip_prune_assoc") == 0) {
 		bss->skip_prune_assoc = atoi(pos);
 	} else if (os_strcmp(buf, "ft_rsnxe_used") == 0) {
@@ -4424,6 +4799,8 @@ static int hostapd_config_fill(struct hostapd_config *conf,
 		bss->sae_confirm_immediate = atoi(pos);
 	} else if (os_strcmp(buf, "sae_pwe") == 0) {
 		bss->sae_pwe = atoi(pos);
+	} else if (os_strcmp(buf, "sae_accept_h2e_without_use") == 0) {
+		bss->sae_accept_h2e_without_use = atoi(pos);
 	} else if (os_strcmp(buf, "sae_pw_id_num") == 0) {
 		bss->sae_pw_id_num = atoi(pos);
 	} else if (os_strcmp(buf, "sae_pw_id_key") == 0) {
@@ -4559,6 +4936,8 @@ static int hostapd_config_fill(struct hostapd_config *conf,
 				WLAN_RRM_CAPS_LINK_MEASUREMENT;
 	} else if (os_strcmp(buf, "gas_address3") == 0) {
 		bss->gas_address3 = atoi(pos);
+	} else if (os_strcmp(buf, "gas_max_peers") == 0) {
+		bss->gas_max_peers = atoi(pos);
 	} else if (os_strcmp(buf, "stationary_ap") == 0) {
 		conf->stationary_ap = atoi(pos);
 	} else if (os_strcmp(buf, "ftm_responder") == 0) {
@@ -4898,6 +5277,8 @@ static int hostapd_config_fill(struct hostapd_config *conf,
 		bss->force_kdk_derivation = atoi(pos);
 	} else if (os_strcmp(buf, "pasn_corrupt_mic") == 0) {
 		bss->pasn_corrupt_mic = atoi(pos);
+	} else if (os_strcmp(buf, "pasn_ecdh_uncompressed") == 0) {
+		bss->pasn_ecdh_uncompressed = atoi(pos);
 	} else if (os_strcmp(buf, "pasn_test_groups") == 0) {
 		int *groups = NULL;
 
@@ -5114,6 +5495,8 @@ struct hostapd_config * hostapd_config_read(const char *fname)
 
 	for (i = 0; i < conf->num_bss; i++)
 		hostapd_set_security_params(conf->bss[i], 1);
+
+	hostapd_config_apply_wmm_override(conf);
 
 	if (hostapd_config_check(conf, 1))
 		errors++;

@@ -42,6 +42,7 @@ struct wpa_pasn_auth_work {
 	unsigned int auth_alg;
 	int group_cipher;
 	int group_mgmt_cipher;
+	bool ltf_keyseed_required;
 #ifdef CONFIG_ENC_ASSOC
 	u16 rsn_capab;
 	u8 *rsnxe_data;
@@ -599,7 +600,8 @@ static void wpas_pasn_configure_next_peer(struct wpa_supplicant *wpa_s,
 					 peer->network_id,
 					 peer->comeback, peer->comeback_len,
 					 WLAN_AUTH_PASN, 0, 0, 0, NULL,
-					 false)) {
+					 false,
+					 peer->ltf_keyseed_required)) {
 			peer->status = PASN_STATUS_FAILURE;
 			wpa_msg(wpa_s, MSG_INFO, PASN_AUTH_STATUS MACSTR
 				" akmp=%s, status=%u",
@@ -762,9 +764,38 @@ static struct wpa_bss * wpas_pasn_allowed(struct wpa_supplicant *wpa_s,
 
 	if (!(rsne_data.key_mgmt & akmp) ||
 	    !(rsne_data.pairwise_cipher & cipher)) {
+		bool sp_match = false;
+		struct wpa_ssid *ssid = wpa_s->current_ssid;
+
+		/*
+		 * The AP's RSNE may omit GCMP-256 or the requested AKM while
+		 * still supporting it via a Security Profile element (IEEE
+		 * P802.11bn/D2.0, 37.33). wpa_supplicant_set_suites() allows
+		 * GCMP-256 in this case for the normal association path; apply
+		 * the same allowance here so PASN does not reject an
+		 * AKMP/cipher combination that the rest of the connection flow
+		 * would accept.
+		 */
+		if (wpas_security_profile_active(wpa_s) &&
+		    cipher == WPA_CIPHER_GCMP_256) {
+			const u8 *sp = wpa_bss_get_ie_ext(
+				bss, WLAN_EID_EXT_SECURITY_PROFILE);
+
+			if (security_profile_get_key_mgmt(
+				    sp, akmp,
+				    ssid ? ssid->security_profiles : NULL))
+				sp_match = true;
+		}
+
+		if (!sp_match) {
+			wpa_printf(MSG_DEBUG,
+				   "PASN: AP does not support requested AKMP or cipher");
+			return NULL;
+		}
+
 		wpa_printf(MSG_DEBUG,
-			   "PASN: AP does not support requested AKMP or cipher");
-		return NULL;
+			   "PASN: AP advertises matching Security Profile for AKMP 0x%x - allowing GCMP-256 despite RSNE",
+			   akmp);
 	}
 
 #ifdef CONFIG_ENC_ASSOC
@@ -799,7 +830,8 @@ static int wpas_eppke_set_rsne(struct wpa_supplicant *wpa_s,
 	u8 rsne[257];
 	int rsne_len;
 
-	rsne_len = wpa_external_auth_add_rsne(rsne, sizeof(rsne),
+	rsne_len = wpa_external_auth_add_rsne(wpa_s->wpa,
+					      rsne, sizeof(rsne),
 					      awork->akmp, awork->cipher,
 					      awork->group_cipher,
 					      awork->group_mgmt_cipher,
@@ -823,6 +855,108 @@ static int wpas_eppke_set_rsne(struct wpa_supplicant *wpa_s,
 #endif /* CONFIG_ENC_ASSOC */
 
 
+#ifdef CONFIG_ENC_ASSOC
+static void wpas_pasn_sec_prof_eppke(struct wpa_supplicant *wpa_s,
+				     struct pasn_data *pasn,
+				     struct wpa_pasn_auth_work *awork,
+				     struct wpa_bss *bss)
+{
+	const u8 *sp, *bitmap;
+	const struct security_profile_entry *profile = NULL;
+	u8 bitmap_len;
+	u8 sp_buf[256];
+	int sp_len;
+	struct wpa_ssid *ssid = wpa_s->current_ssid;
+
+	if (!wpas_security_profile_active(wpa_s))
+		return;
+
+	/*
+	 * Security Profile + EPPKE (external auth path):
+	 * Populate the Security Profile IE based on driver parameters
+	 * given in external auth (awork->akmp, awork->cipher).
+	 *
+	 * Per IEEE P802.11bn/D2.0, 37.33, include the Security Profile element
+	 * in EPPKE Auth1 frame only when all three conditions are met:
+	 *   1. Security profile support is active
+	 *   2. AP is advertising the Security Profile element
+	 *   3. A matching profile number can be derived from the
+	 *      driver-provided AKM (awork->akmp) and pairwise cipher
+	 *      (awork->cipher)
+	 *
+	 * Auth1 contains RSNE; Auth3 does not -- so this element is
+	 * appended to Auth1 only via pasn_set_security_profile().
+	 * This is independent of SMD.
+	 */
+
+	sp = wpa_bss_get_ie_ext(bss, WLAN_EID_EXT_SECURITY_PROFILE);
+	if (!sp || sp[1] < 3)
+		return;
+
+	bitmap_len = sp[4] & 0x0F;
+	if (sp[1] < 3 + bitmap_len)
+		return;
+
+	bitmap = sp + 5;
+
+	/*
+	 * Use security_profile_select_num() to uniquely identify the profile.
+	 *
+	 * For EPPKE external auth, eap_over_auth is always false (EPPKE is not
+	 * 802.1X). EPPKE sub-profile disambiguation (profiles 0/1/2) is handled
+	 * by awork->akmp itself. Per IEEE P802.11bn/D2.0, Table 9-bb18,
+	 * profiles 1 and 2 use the SAE_EXT_KEY (hash-to-element) AKM variants
+	 * specifically, not the legacy SAE/FT-SAE AKMs:
+	 *   WPA_KEY_MGMT_EPPKE          -> profile 0
+	 *   WPA_KEY_MGMT_SAE_EXT_KEY    -> profile 1
+	 *   WPA_KEY_MGMT_FT_SAE_EXT_KEY -> profile 2
+	 * No new driver attribute is required.
+	 */
+	profile = security_profile_select(awork->akmp, awork->cipher,
+					  false, true,
+					  ssid ? ssid->security_profiles : NULL,
+					  bitmap, bitmap_len);
+	if (!profile)
+		return;
+
+	/*
+	 * External auth path: build the Security Profile element from the
+	 * actual driver-negotiated RSN Capabilities (awork->rsn_capab) and
+	 * RSNXE (awork->rsnxe_data), not from wpa_s->wpa state, since wpa_sm_*
+	 * fields are not populated/updated for external auth. This guarantees
+	 * the element's Reduced/Extended RSN Capabilities fields match exactly
+	 * what is placed in the RSNE/RSNXE actually sent in this EPPKE Auth1
+	 * frame (IEEE P802.11bn/D2.0, 9.4.2.369).
+	 */
+	sp_len = security_profile_build(awork->rsn_capab, awork->rsnxe_data,
+					awork->rsnxe_data ?
+					2 + awork->rsnxe_data[1] : 0,
+					profile->number,
+					sp_buf, sizeof(sp_buf));
+	if (sp_len > 0 && pasn_set_security_profile(pasn, sp_buf, sp_len) == 0)
+		wpa_printf(MSG_DEBUG,
+			   "EPPKE: Including Security Profile element in external auth EPPKE Auth1 frame (profile=%d)",
+			   profile->number);
+}
+#endif /* CONFIG_ENC_ASSOC */
+
+
+/*
+ * The Security Profile element's copy of the Extended RSN Capabilities is
+ * considered only for EPPKE. Other PASN uses the AP's RSNXE.
+ */
+static bool wpas_pasn_ap_rsnx_capab(struct wpa_supplicant *wpa_s,
+				    struct wpa_bss *bss, unsigned int auth_alg,
+				    unsigned int capab)
+{
+	if (auth_alg == WLAN_AUTH_EPPKE)
+		return wpas_eppke_ap_rsnx_capab(wpa_s, bss, capab);
+
+	return ieee802_11_rsnx_capab(wpa_bss_get_rsnxe(wpa_s, bss, NULL, false),
+				     capab);
+}
+
+
 static void wpas_pasn_auth_start_cb(struct wpa_radio_work *work, int deinit)
 {
 	struct wpa_supplicant *wpa_s = work->wpa_s;
@@ -836,7 +970,7 @@ static void wpas_pasn_auth_start_cb(struct wpa_radio_work *work, int deinit)
 	u16 fils_info;
 #endif /* CONFIG_FILS */
 	u64 capab = 0;
-	bool derive_kdk;
+	bool derive_kdk, ap_secure_ltf;
 	int ret;
 
 	wpa_printf(MSG_DEBUG, "PASN: auth_start_cb: deinit=%d", deinit);
@@ -866,17 +1000,22 @@ static void wpas_pasn_auth_start_cb(struct wpa_radio_work *work, int deinit)
 		goto fail;
 	}
 
-	rsne = wpa_bss_get_rsne(wpa_s, bss, NULL, false);
+	rsne = wpa_bss_get_ie(bss, WLAN_EID_RSN);
 	if (!rsne) {
 		wpa_printf(MSG_DEBUG, "PASN: BSS without RSNE");
 		goto fail;
 	}
 
-	rsnxe = wpa_bss_get_rsnxe(wpa_s, bss, NULL, false);
-
+	/*
+	 * Use the RSNXOE, if it was included, for actual AP capability check.
+	 * With EPPKE, the AP might omit or mask the RSNXE, so the Security
+	 * Profile element's copy of the Extended RSN Capabilities is also
+	 * considered.
+	 */
+	ap_secure_ltf = wpas_pasn_ap_rsnx_capab(wpa_s, bss, awork->auth_alg,
+						WLAN_RSNX_CAPAB_SECURE_LTF);
 	derive_kdk = (wpa_s->drv_flags2 & WPA_DRIVER_FLAGS2_SEC_LTF_STA) &&
-		ieee802_11_rsnx_capab(rsnxe,
-				      WLAN_RSNX_CAPAB_SECURE_LTF);
+		ap_secure_ltf;
 #ifdef CONFIG_TESTING_OPTIONS
 	if (!derive_kdk)
 		derive_kdk = wpa_s->conf->force_kdk_derivation;
@@ -889,13 +1028,14 @@ static void wpas_pasn_auth_start_cb(struct wpa_radio_work *work, int deinit)
 	wpa_printf(MSG_DEBUG, "PASN: kdk_len=%zu", pasn->kdk_len);
 
 	if ((wpa_s->drv_flags2 & WPA_DRIVER_FLAGS2_SEC_LTF_STA) &&
-	    ieee802_11_rsnx_capab(rsnxe, WLAN_RSNX_CAPAB_SECURE_LTF))
+	    ap_secure_ltf)
 		pasn->secure_ltf = true;
 	else
 		pasn->secure_ltf = false;
 
 #ifdef CONFIG_TESTING_OPTIONS
 	pasn->corrupt_mic = wpa_s->conf->pasn_corrupt_mic;
+	pasn->uncompressed = wpa_s->conf->pasn_ecdh_uncompressed;
 #endif /* CONFIG_TESTING_OPTIONS */
 
 	if (wpa_key_mgmt_sae(awork->akmp))
@@ -926,7 +1066,8 @@ static void wpas_pasn_auth_start_cb(struct wpa_radio_work *work, int deinit)
 		}
 	}
 	if ((wpa_s->drv_flags2 & WPA_DRIVER_FLAGS2_SPP_AMSDU) &&
-	    ieee802_11_rsnx_capab(rsnxe, WLAN_RSNX_CAPAB_SPP_A_MSDU))
+	    wpas_pasn_ap_rsnx_capab(wpa_s, bss, awork->auth_alg,
+				    WLAN_RSNX_CAPAB_SPP_A_MSDU))
 		capab |= BIT(WLAN_RSNX_CAPAB_SPP_A_MSDU);
 	ssid = wpa_config_get_network(wpa_s->conf, awork->network_id);
 #ifdef CONFIG_ENC_ASSOC
@@ -936,21 +1077,30 @@ static void wpas_pasn_auth_start_cb(struct wpa_radio_work *work, int deinit)
 				   "EPPKE: No network profile found");
 			goto fail;
 		}
-		if (!ieee802_11_rsnx_capab(rsnxe, WLAN_RSNX_CAPAB_KEK_IN_PASN))
-		{
+		/*
+		 * Security Profile element preference (IEEE P802.11bn/D2.0,
+		 * 37.33):
+		 * check both the AP RSNXE and the (unmasked) Extended
+		 * RSN Capabilities embedded in the Security Profile element --
+		 * the AP might mask capabilities from the RSNXE, but not from
+		 * the Security Profile element's copy.
+		 */
+		if (!wpas_eppke_ap_rsnx_capab(wpa_s, bss,
+					     WLAN_RSNX_CAPAB_KEK_IN_PASN)) {
 			wpa_printf(MSG_INFO,
 				   "EPPKE: KEK_IN_PASN not set in AP RSNXE");
 			goto fail;
 		}
-		if (!ieee802_11_rsnx_capab(rsnxe,
-					   WLAN_RSNX_CAPAB_ASSOC_FRAME_ENCRYPTION)) {
+		if (!wpas_eppke_ap_rsnx_capab(
+			    wpa_s, bss,
+			    WLAN_RSNX_CAPAB_ASSOC_FRAME_ENCRYPTION)) {
 			wpa_printf(MSG_INFO,
 				   "EPPKE: ASSOC_FRAME_ENCRYPTION not set in AP RSNXE");
 			goto fail;
 		}
 		if (awork->akmp == WPA_KEY_MGMT_EPPKE &&
-		    !ieee802_11_rsnx_capab(rsnxe,
-					   WLAN_RSNX_CAPAB_UNAUTH_EPPKE)) {
+		    !wpas_eppke_ap_rsnx_capab(wpa_s, bss,
+					     WLAN_RSNX_CAPAB_UNAUTH_EPPKE)) {
 			wpa_printf(MSG_DEBUG,
 				   "EPPKE: AP does not support unauthenticated EPPKE");
 			goto fail;
@@ -978,12 +1128,15 @@ static void wpas_pasn_auth_start_cb(struct wpa_radio_work *work, int deinit)
 			if ((wpa_s->drv_flags2 &
 			     WPA_DRIVER_FLAGS2_PMKSA_PRIVACY) &&
 			    ssid->pmksa_privacy &&
-			    ieee802_11_rsnx_capab(
-				    rsnxe,
+			    wpas_eppke_ap_rsnx_capab(
+				    wpa_s, bss,
 				    WLAN_RSNX_CAPAB_PMKSA_CACHING_PRIVACY))
 				capab |= BIT(
 					WLAN_RSNX_CAPAB_PMKSA_CACHING_PRIVACY);
 #endif /* CONFIG_PMKSA_PRIVACY */
+
+			wpas_pasn_sec_prof_eppke(wpa_s, pasn, awork, bss);
+
 		}
 	}
 #endif /* CONFIG_ENC_ASSOC */
@@ -1085,6 +1238,11 @@ static void wpas_pasn_auth_start_cb(struct wpa_radio_work *work, int deinit)
 	}
 #endif /* CONFIG_ENC_ASSOC */
 
+	/* PASN has not been defined to be modified for RSN overriding, so use
+	 * the RSNE and RSNXE from the AP for PASN MIC calculation instead of
+	 * the RSNO elements, if any. */
+	rsnxe = wpa_bss_get_ie(bss, WLAN_EID_RSNX);
+
 	ret = wpas_pasn_start(pasn, awork->own_addr, awork->peer_addr,
 			      awork->peer_addr, awork->akmp, awork->cipher,
 			      awork->group, bss->freq, rsne, *(rsne + 1) + 2,
@@ -1116,7 +1274,8 @@ int wpas_pasn_auth_start(struct wpa_supplicant *wpa_s,
 			 const u8 *comeback, size_t comeback_len,
 			 unsigned int auth_alg, int group_cipher,
 			 int group_mgmt_cipher, u16 rsn_capab,
-			 const u8 *rsnxe_data, bool is_ml_peer)
+			 const u8 *rsnxe_data, bool is_ml_peer,
+			 bool ltf_keyseed_required)
 {
 	struct wpa_pasn_auth_work *awork;
 	struct wpa_bss *bss;
@@ -1151,6 +1310,21 @@ int wpas_pasn_auth_start(struct wpa_supplicant *wpa_s,
 	if (!bss)
 		return -1;
 
+	if (ltf_keyseed_required &&
+	    !(wpa_s->drv_flags2 & WPA_DRIVER_FLAGS2_SEC_LTF_STA)) {
+		wpa_printf(MSG_DEBUG,
+			   "PASN: LTF keyseed required but local device does not support Secure LTF");
+		return -1;
+	}
+
+	if (ltf_keyseed_required &&
+	    !wpas_pasn_ap_rsnx_capab(wpa_s, bss, auth_alg,
+				     WLAN_RSNX_CAPAB_SECURE_LTF)) {
+		wpa_printf(MSG_DEBUG,
+			   "PASN: LTF keyseed required but peer does not support Secure LTF");
+		return -1;
+	}
+
 	wpas_pasn_reset(wpa_s);
 
 	awork = os_zalloc(sizeof(*awork));
@@ -1166,6 +1340,7 @@ int wpas_pasn_auth_start(struct wpa_supplicant *wpa_s,
 	awork->auth_alg = auth_alg;
 	awork->group_cipher = group_cipher;
 	awork->group_mgmt_cipher = group_mgmt_cipher;
+	awork->ltf_keyseed_required = ltf_keyseed_required;
 #ifdef CONFIG_ENC_ASSOC
 	awork->rsn_capab = rsn_capab;
 	awork->is_ml_peer = is_ml_peer;
@@ -1246,6 +1421,7 @@ static int wpas_pasn_immediate_retry(struct wpa_supplicant *wpa_s,
 	u8 peer_addr[ETH_ALEN];
 	int network_id;
 	unsigned int auth_alg;
+	bool ltf_keyseed_required;
 
 	wpa_printf(MSG_DEBUG, "PASN: Immediate retry");
 	os_memcpy(own_addr, pasn->own_addr, ETH_ALEN);
@@ -1262,6 +1438,8 @@ static int wpas_pasn_immediate_retry(struct wpa_supplicant *wpa_s,
 	 */
 	auth_alg = pasn->auth_alg;
 
+	ltf_keyseed_required = pasn->secure_ltf;
+
 	wpas_pasn_reset(wpa_s);
 
 	return wpas_pasn_auth_start(wpa_s, own_addr, peer_addr, akmp, cipher,
@@ -1269,7 +1447,8 @@ static int wpas_pasn_immediate_retry(struct wpa_supplicant *wpa_s,
 				    params->comeback_len, auth_alg,
 				    pasn->group_cipher,
 				    pasn->group_mgmt_cipher, pasn->rsn_capab,
-				    pasn->rsnxe_ie, pasn->is_ml_peer);
+				    pasn->rsnxe_ie, pasn->is_ml_peer,
+				    ltf_keyseed_required);
 }
 
 
@@ -1376,7 +1555,7 @@ int wpas_pasn_auth_rx(struct wpa_supplicant *wpa_s,
 				  PMKID_LEN);
 #endif /* CONFIG_SME */
 			wpa_sm_set_pmk(wpa_s->wpa, pasn->pmk, pasn->pmk_len,
-				       pasn->sae.pmkid, NULL);
+				       pasn->sae.pmkid, NULL, pasn->group);
 		}
 	}
 

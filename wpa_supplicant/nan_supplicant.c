@@ -54,6 +54,8 @@
 
 #define DEFAULT_NAN_BOOTSTRAP_COMEBACK_TIMEOUT 1024
 
+#define WPAS_NAN_PIK_CACHE_SIZE 32
+
 /* Default NAN NIK lifetime in seconds - 12 hours */
 #define NAN_NIK_LIFETIME_DEFAULT 43200
 
@@ -181,10 +183,25 @@ static void clear_sched_config(struct nan_schedule_config *sched_cfg)
 }
 
 
+static void wpas_nan_sched_update_done_timeout(void *eloop_ctx,
+					       void *timeout_ctx)
+{
+	struct wpa_supplicant *wpa_s = eloop_ctx;
+
+	wpas_notify_nan_sched_update_done(wpa_s, true);
+}
+
+
 static void wpas_nan_stop_cb(void *ctx)
 {
 	struct wpa_supplicant *wpa_s = ctx;
 	int i;
+
+	eloop_cancel_timeout(wpas_nan_sched_update_done_timeout, wpa_s, NULL);
+
+	/* A deferred update will never be completed by the driver now */
+	clear_sched_config(&wpa_s->nan_sched_update.sched);
+	nan_set_sched_update_pending(wpa_s->nan, false);
 
 	for (i = 0; i < MAX_NAN_RADIOS; i++) {
 		if (wpa_s->nan_sched[i].num_channels) {
@@ -480,6 +497,10 @@ static int wpas_nan_configure_nmi_sta_capa(struct wpa_supplicant *wpa_s,
 	ie = get_ie(elems, elems_len, WLAN_EID_VHT_CAP);
 	sta_params.vht_capabilities = ie ? (const void *) (ie + 2) : NULL;
 
+	ie = get_ie_ext(elems, elems_len, WLAN_EID_EXT_HE_CAPABILITIES);
+	sta_params.he_capab = ie ? (const void *) (ie + 3) : NULL;
+	sta_params.he_capab_len = ie ? ie[1] - 1 : 0;
+
 	return wpa_drv_sta_add(wpa_s, &sta_params);
 }
 
@@ -749,11 +770,44 @@ static void wpas_nan_remove_ndi_sta(struct wpa_supplicant *wpa_s,
 }
 
 
+static int wpas_nan_ndp_rekey_keys(struct wpa_supplicant *wpa_s,
+				   struct nan_ndp_connection_params *params)
+{
+	struct wpa_supplicant *ndi_wpa_s;
+	enum nan_cipher_suite_id csid;
+	u8 tk[WPA_TK_MAX_LEN];
+	size_t tk_len;
+	int ret;
+
+	ndi_wpa_s = wpas_nan_get_ndi_iface(wpa_s, params->local_ndi);
+	if (!ndi_wpa_s || !params->install_keys ||
+	    nan_peer_get_tk(wpa_s->nan, params->ndp_id.peer_nmi,
+			    params->peer_ndi, params->local_ndi, tk, &tk_len,
+			    &csid)) {
+		wpa_printf(MSG_INFO, "NAN: No new ND-TK for NDI station "
+			   MACSTR, MAC2STR(params->peer_ndi));
+		return -1;
+	}
+
+	/* The NDI station and the NDP continue; replace the pairwise key */
+	ret = wpas_nan_set_ndi_keys(ndi_wpa_s, params->peer_ndi, csid, tk,
+				    tk_len);
+	forced_memzero(tk, tk_len);
+	if (ret)
+		wpa_printf(MSG_INFO, "NAN: Failed to install new ND-TK for "
+			   MACSTR, MAC2STR(params->peer_ndi));
+	return ret;
+}
+
+
 static int wpas_nan_ndp_connected_cb(void *ctx,
 				     struct nan_ndp_connection_params *params)
 {
 	struct wpa_supplicant *wpa_s = ctx;
 	int ret;
+
+	if (params->nd_tk_rekey)
+		return wpas_nan_ndp_rekey_keys(wpa_s, params);
 
 	ret = wpas_nan_add_ndi_sta(wpa_s, params);
 	if (ret) {
@@ -979,12 +1033,18 @@ static bool wpas_nan_is_valid_publish_id_cb(void *ctx, u8 instance_id,
 
 static void wpas_nan_bootstrap_request_cb(void *ctx, const u8 *peer_nmi,
 					  u16 pbm, int handle,
-					  u8 requestor_instance_id)
+					  u8 requestor_instance_id,
+					  const char *locale,
+					  const char *vendor_name,
+					  const char *model_name,
+					  const char *pairing_name)
 {
 	struct wpa_supplicant *wpa_s = ctx;
 
 	wpas_notify_nan_bootstrap_request(wpa_s, peer_nmi, pbm, handle,
-					  requestor_instance_id);
+					  requestor_instance_id, locale,
+					  vendor_name, model_name,
+					  pairing_name);
 }
 
 
@@ -1015,15 +1075,20 @@ static void wpas_nan_schedule_changed_cb(void *ctx, const u8 *peer_nmi)
 
 static int wpas_nan_transmit_followup_cb(void *ctx, const u8 *peer_nmi,
 					 const struct wpabuf *attrs, int handle,
-					 u8 req_instance_id)
+					 u8 req_instance_id,
+					 unsigned int peer_freq)
 {
 	struct wpa_supplicant *wpa_s = ctx;
 
 	if (!wpa_s->nan_de)
 		return -1;
+	wpa_printf(MSG_DEBUG,
+		   "NAN: Sending follow-up frame (peer_freq=%u)", peer_freq);
 
+	nan_setup_transient_peer(wpa_s->nan, peer_nmi);
 	return nan_de_transmit(wpa_s->nan_de, handle, NULL, NULL,
-			       peer_nmi, req_instance_id, attrs, NULL);
+			       peer_nmi, req_instance_id, attrs, NULL,
+			       peer_freq);
 }
 
 
@@ -1038,46 +1103,129 @@ static u16 wpas_nan_get_service_bootstrap_methods(void *ctx, int handle)
 }
 
 
-#ifdef CONFIG_PASN
-
-static int wpas_nan_pasn_send_cb(void *ctx, const u8 *data, size_t data_len)
+static const int * wpas_nan_get_service_cipher_suites(void *ctx, int handle)
 {
 	struct wpa_supplicant *wpa_s = ctx;
 
-	return wpa_drv_send_mlme(wpa_s, data, data_len, 0, 0, 0);
+	if (!wpa_s->nan_de)
+		return NULL;
+
+	return nan_de_get_cipher_suites_list(wpa_s->nan_de, handle);
 }
 
 
-static int wpas_nan_pasn_auth_status_cb(void *ctx, const u8 *peer_addr,
-					int akmp, int cipher, u16 status,
-					struct wpa_ptk *ptk, const u8 *nd_pmk)
+static int wpas_nan_get_pbea_info(void *ctx, int handle, u16 *extended_pbm,
+				  const u8 **pairing_setup_info,
+				  u16 *pairing_setup_info_len)
+{
+	struct wpa_supplicant *wpa_s = ctx;
+
+	if (!wpa_s->nan_de)
+		return -1;
+
+	return nan_de_get_pbea_info(wpa_s->nan_de, handle, extended_pbm,
+				    pairing_setup_info, pairing_setup_info_len);
+}
+
+
+#ifdef CONFIG_PASN
+
+static int wpas_nan_pasn_send_cb(void *ctx, const u8 *data, size_t data_len,
+				 unsigned int freq)
+{
+	struct wpa_supplicant *wpa_s = ctx;
+
+	return wpa_drv_send_mlme(wpa_s, data, data_len, 0, freq, 0);
+}
+
+
+/*
+ * wpas_nan_install_nm_tk_cb - Install the NM-TK in the driver
+ *
+ * Called by the NAN pairing layer before PASN M2 is transmitted (responder
+ * path). The PTK is already derived at this point (pasn_derive_keys() has run),
+ * so the driver can set up the pairwise key entry before the peer sends M3.
+ * Some firmware require the key to be present before they will accept
+ * subsequent NAN management frames from the peer.
+ *
+ * Non-cluster pairing does not require a driver key entry. The caller decides
+ * whether a driver failure is fatal for the current handshake.
+ */
+static int wpas_nan_install_nm_tk_cb(void *ctx, const u8 *peer_addr,
+				     int cipher, const u8 *tk, size_t tk_len)
 {
 	struct wpa_supplicant *wpa_s = ctx;
 	enum wpa_alg alg;
 	u8 seq[6];
 
-	wpas_notify_nan_pairing_status(wpa_s, peer_addr, akmp, cipher,
-				       status, nd_pmk);
-
-	if (status != WLAN_STATUS_SUCCESS)
-		return 0;
-
-	if (!ptk) {
+	if (nan_peer_no_shared_cluster(wpa_s->nan, peer_addr)) {
 		wpa_printf(MSG_DEBUG,
-			   "NAN: No PTK provided after pairing with peer "
+			   "NAN: Skip NM-TK driver install for peer "
 			   MACSTR, MAC2STR(peer_addr));
-		return -1;
+		return 0;
+	}
+
+	/* A NULL tk signals key removal after a failed early install. */
+	if (!tk || !tk_len) {
+		wpa_printf(MSG_DEBUG,
+			   "NAN: Remove NM-TK from the driver for peer " MACSTR,
+			   MAC2STR(peer_addr));
+		wpa_drv_set_key(wpa_s, -1, WPA_ALG_NONE, peer_addr, 0, 0,
+				NULL, 0, NULL, 0, KEY_FLAG_PAIRWISE);
+		return 0;
 	}
 
 	alg = cipher == WPA_CIPHER_CCMP ? WPA_ALG_CCMP : WPA_ALG_GCMP_256;
 	os_memset(seq, 0, sizeof(seq));
-	if (wpa_drv_set_key(wpa_s, -1, alg, peer_addr, 0, 1, seq, sizeof(seq),
-			    ptk->tk, ptk->tk_len, KEY_FLAG_PAIRWISE_RX_TX)) {
-		wpa_printf(MSG_INFO,
-			   "NAN: Failed to install NM-TK for peer " MACSTR,
-			   MAC2STR(peer_addr));
+
+	if (wpa_drv_set_key(wpa_s, -1, alg, peer_addr, 0, 1,
+			    seq, sizeof(seq), tk, tk_len,
+			    KEY_FLAG_PAIRWISE_RX_TX)) {
+		wpa_printf(MSG_DEBUG, "NAN: Failed to install NM-TK for peer "
+			   MACSTR, MAC2STR(peer_addr));
 		return -1;
 	}
+
+	wpa_printf(MSG_DEBUG,
+		   "NAN: NM-TK installed before PASN M2 TX for peer " MACSTR,
+		   MAC2STR(peer_addr));
+	return 0;
+}
+
+
+static int wpas_nan_pasn_auth_status_cb(void *ctx, const u8 *peer_addr,
+					int akmp, int cipher, u16 status,
+					struct wpa_ptk *ptk, const u8 *nd_pmk,
+					const char *psi_locale,
+					const char *psi_vendor_name,
+					const char *psi_model_name,
+					const char *psi_pairing_name)
+{
+	struct wpa_supplicant *wpa_s = ctx;
+
+	if (status == WLAN_STATUS_SUCCESS) {
+		if (!ptk) {
+			wpa_printf(MSG_DEBUG,
+				   "NAN: No PTK provided after pairing with peer "
+				   MACSTR, MAC2STR(peer_addr));
+			return -1;
+		}
+
+		if (!nan_peer_nm_tk_installed(wpa_s->nan, peer_addr) &&
+		    wpas_nan_install_nm_tk_cb(wpa_s, peer_addr,
+					      cipher, ptk->tk,
+					      ptk->tk_len) < 0)
+			return -1;
+
+		nan_peer_store_pairing_tk(wpa_s->nan, peer_addr,
+					  ptk->tk, ptk->tk_len);
+		nan_pairing_store_sae_pmkid(wpa_s->nan, peer_addr);
+	}
+
+	wpas_notify_nan_pairing_status(wpa_s, peer_addr, akmp, cipher,
+				       status, nd_pmk, psi_locale,
+				       psi_vendor_name, psi_model_name,
+				       psi_pairing_name);
 
 	return 0;
 }
@@ -1235,6 +1383,68 @@ static const struct wpabuf * wpas_nan_get_npk_akmp_cb(void *ctx,
 }
 
 
+static void wpas_nan_delete_npk_cb(void *ctx, const u8 *peer_nmi,
+				   const u8 *nik)
+{
+	struct wpa_supplicant *wpa_s = ctx;
+	struct wpa_dev_ik *ik;
+
+	for (ik = wpa_s->conf->identity; ik; ik = ik->next) {
+		if (ik->dik && wpabuf_len(ik->dik) == NAN_NIK_LEN &&
+		    os_memcmp(wpabuf_head(ik->dik), nik, NAN_NIK_LEN) == 0) {
+			wpa_printf(MSG_DEBUG,
+				   "NAN: Remove device identity id=%d of peer "
+				   MACSTR, ik->id, MAC2STR(peer_nmi));
+			wpa_config_remove_identity(wpa_s->conf, ik->id);
+			return;
+		}
+	}
+
+	wpa_printf(MSG_DEBUG, "NAN: No device identity for peer " MACSTR,
+		   MAC2STR(peer_nmi));
+}
+
+
+static void wpas_nan_cm_terminated_cb(void *ctx, const u8 *peer_nmi,
+				      enum nan_cm_sa type,
+				      const u8 *init_ndi, const u8 *resp_ndi,
+				      bool locally_generated)
+{
+	struct wpa_supplicant *wpa_s = ctx;
+
+	wpas_notify_nan_cm_terminated(wpa_s, peer_nmi, type, init_ndi,
+				      resp_ndi, locally_generated);
+}
+
+
+static int wpas_nan_set_ndp_schedule(struct wpa_supplicant *wpa_s,
+				     struct nan_ndp_params *ndp);
+
+static int wpas_nan_get_ndp_schedule_cb(void *ctx,
+					struct nan_ndp_params *params)
+{
+	return wpas_nan_set_ndp_schedule(ctx, params);
+}
+
+
+static void wpas_nan_cm_nd_tk_rekeyed_cb(void *ctx, const u8 *peer_nmi,
+					 u8 ndp_id, const u8 *init_ndi,
+					 const u8 *resp_ndi)
+{
+	wpas_notify_nan_cm_nd_tk_rekeyed(ctx, peer_nmi, ndp_id, init_ndi,
+					 resp_ndi);
+}
+
+
+static void wpas_nan_pkr_updated_cb(void *ctx, const u8 *peer_nmi,
+				    const u8 *iik, bool revoked)
+{
+	struct wpa_supplicant *wpa_s = ctx;
+
+	wpas_notify_nan_pkr_update(wpa_s, peer_nmi, iik, revoked);
+}
+
+
 static void
 wpas_nan_pasn_pairing_request_cb(void *ctx, const u8 *peer_nmi, u8 csid,
 				 u8 instance_id,
@@ -1304,14 +1514,57 @@ static int wpas_nan_get_peer_inactivity(void *ctx, const u8 *local_ndi,
 }
 
 
+/*
+ * Wi-Fi Generational Info of the Device Capability Extension attribute
+ * (Wi-Fi Aware R5 draft v0.0.16, Table 173, b12-b15) from the NAN PHY
+ * capabilities reported by the driver.
+ */
+static u8 wpas_nan_wifi_gen(struct wpa_supplicant *wpa_s)
+{
+	if (wpa_s->nan_capa.he_valid)
+		return 6;
+	if (wpa_s->nan_capa.vht_valid)
+		return 5;
+	if (wpa_s->nan_capa.ht_capab)
+		return 4;
+	return 0;
+}
+
+
+/*
+ * Connection Management capabilities of the Device Capability Extension
+ * attribute (Wi-Fi Aware R5 draft v0.0.16, Table 173) that are supported by
+ * the implementation. The procedures are used with paired peers and need
+ * NAFs, which can be sent only when the driver supports NDPs.
+ */
+static u8 wpas_nan_cm_capa(struct wpa_supplicant *wpa_s)
+{
+#ifdef CONFIG_PASN
+	if (wpa_s->nan_capa.drv_flags & WPA_DRIVER_FLAGS_NAN_SUPPORT_NDP)
+		return NAN_DEV_CAPA_EXT_INFO_2_CM_MASK;
+#endif /* CONFIG_PASN */
+	return 0;
+}
+
+
 int wpas_nan_init(struct wpa_supplicant *wpa_s)
 {
 	struct nan_config nan;
+	size_t max_mmpdu_len, followup_overhead;
 
-	if (!(wpa_s->drv_flags2 & WPA_DRIVER_FLAGS2_SUPPORT_NAN) ||
+	if (wpa_s->nan)
+		return 0;
+
+	if (!(wpa_s->drv_flags2 & WPA_DRIVER_FLAGS2_SUPPORT_NAN)) {
+		wpa_printf(MSG_DEBUG, "NAN: NAN is not supported");
+		return -1;
+	}
+
+	/* Sync config capability is only required for cluster management. */
+	if (wpa_s->nan_mgmt &&
 	    !(wpa_s->nan_capa.drv_flags &
 	      WPA_DRIVER_FLAGS_NAN_SUPPORT_SYNC_CONFIG)) {
-		wpa_printf(MSG_INFO, "NAN: Driver does not support NAN");
+		wpa_printf(MSG_DEBUG, "NAN: NAN sync config not supported");
 		return -1;
 	}
 
@@ -1323,23 +1576,29 @@ int wpas_nan_init(struct wpa_supplicant *wpa_s)
 	nan.stop = wpas_nan_stop_cb;
 	nan.update_config = wpas_nan_update_config_cb;
 
-	/* NDP and bootstrapping enabled */
-	if (wpa_s->nan_capa.drv_flags & WPA_DRIVER_FLAGS_NAN_SUPPORT_NDP) {
 #ifdef CONFIG_PASN
-		wpa_printf(MSG_DEBUG, "NAN: Pairing support enabled");
-		nan.send_pasn = wpas_nan_pasn_send_cb;
-		nan.pairing_result_cb = wpas_nan_pasn_auth_status_cb;
-		nan.update_pairing_credentials =
-			wpas_nan_update_pairing_credentials_cb;
-		nan.get_npk_akmp = wpas_nan_get_npk_akmp_cb;
-		nan.pairing_request = wpas_nan_pasn_pairing_request_cb;
-		nan.pairing_cfg.pairing_setup = true;
-		nan.pairing_cfg.npk_caching = true;
-		nan.pairing_cfg.pairing_verification = true;
-		nan.pairing_cfg.cipher_suites = NAN_PAIRING_PASN_128 |
-			NAN_PAIRING_PASN_256;
+	/* Pairing callbacks are registered for all interfaces */
+	wpa_printf(MSG_DEBUG, "NAN: Pairing support enabled");
+	nan.send_pasn = wpas_nan_pasn_send_cb;
+	nan.pairing_result_cb = wpas_nan_pasn_auth_status_cb;
+	nan.install_nm_tk = wpas_nan_install_nm_tk_cb;
+	nan.update_pairing_credentials = wpas_nan_update_pairing_credentials_cb;
+	nan.get_npk_akmp = wpas_nan_get_npk_akmp_cb;
+	nan.delete_npk = wpas_nan_delete_npk_cb;
+	nan.cm_terminated = wpas_nan_cm_terminated_cb;
+	nan.get_ndp_schedule = wpas_nan_get_ndp_schedule_cb;
+	nan.cm_nd_tk_rekeyed = wpas_nan_cm_nd_tk_rekeyed_cb;
+	nan.pkr_updated = wpas_nan_pkr_updated_cb;
+	nan.pairing_request = wpas_nan_pasn_pairing_request_cb;
+	nan.pairing_cfg.pairing_setup = true;
+	nan.pairing_cfg.npk_caching = true;
+	nan.pairing_cfg.pairing_verification = true;
+	nan.pairing_cfg.cipher_suites = NAN_PAIRING_PASN_128 |
+		NAN_PAIRING_PASN_256;
 #endif /* CONFIG_PASN */
 
+	/* NDP and bootstrapping enabled */
+	if (wpa_s->nan_capa.drv_flags & WPA_DRIVER_FLAGS_NAN_SUPPORT_NDP) {
 		wpa_printf(MSG_DEBUG, "NAN: NDP support enabled");
 
 		nan.ndp_action_notif = wpas_nan_ndp_action_notif_cb;
@@ -1359,6 +1618,8 @@ int wpas_nan_init(struct wpa_supplicant *wpa_s)
 		nan.transmit_followup = wpas_nan_transmit_followup_cb;
 		nan.get_supported_bootstrap_methods =
 			wpas_nan_get_service_bootstrap_methods;
+		nan.get_cipher_suites_list = wpas_nan_get_service_cipher_suites;
+		nan.get_pbea_info = wpas_nan_get_pbea_info;
 
 		if (wpa_s->driver->get_inact_sec)
 			nan.get_peer_inactivity = wpas_nan_get_peer_inactivity;
@@ -1441,12 +1702,36 @@ int wpas_nan_init(struct wpa_supplicant *wpa_s)
 
 	nan.nik_lifetime = NAN_NIK_LIFETIME_DEFAULT;
 	nan.max_ndl_idle_period = DEFAULT_NAN_MAX_NDL_IDLE_PERIOD;
+	nan.wifi_gen = wpas_nan_wifi_gen(wpa_s);
+	nan.dev_capa_ext_info_2 = wpas_nan_cm_capa(wpa_s);
+
+	/*
+	 * Default maximum Service Specific Info length for SDEA in a unicast
+	 * follow-up: the largest MMPDU minus the IEEE 802.11 header, the NAN
+	 * SDF header (Category, Action, OUI, OUI Type), and room for other
+	 * attributes. Also add some extra room for unknown extensions and
+	 * potential vendor specific elements, etc.
+	 */
+	followup_overhead = IEEE80211_HDRLEN + 7 + 64 + 100;
+	max_mmpdu_len = wpa_s->drv_max_mmpdu_len_rx;
+	if (max_mmpdu_len <= followup_overhead) {
+		/* Maximum MMPDU length is not known, so use a conservative
+		 * guess on what is likely to go through. */
+		max_mmpdu_len = 1400;
+	}
+	nan.max_ssi_len = max_mmpdu_len - followup_overhead;
 
 	wpa_s->nan = nan_init(&nan);
 	if (!wpa_s->nan) {
 		wpa_printf(MSG_INFO, "NAN: Failed to init");
 		return -1;
 	}
+
+	/* Pairwise identities are kept across NAN restarts */
+	if (!wpa_s->nan_pik_cache)
+		wpa_s->nan_pik_cache =
+			nan_pik_cache_init(WPAS_NAN_PIK_CACHE_SIZE);
+	nan_set_pik_cache(wpa_s->nan, wpa_s->nan_pik_cache);
 
 	/* Set the default configuration */
 	os_memset(&wpa_s->nan_cluster_config, 0,
@@ -1502,9 +1787,12 @@ void wpas_nan_deinit(struct wpa_supplicant *wpa_s)
 	if (!wpa_s || !wpa_s->nan)
 		return;
 
+	eloop_cancel_timeout(wpas_nan_sched_update_done_timeout, wpa_s, NULL);
+
 	for (i = 0; i < MAX_NAN_RADIOS; i++)
 		clear_sched_config(&wpa_s->nan_sched[i]);
 
+	nan_set_pik_cache(wpa_s->nan, NULL);
 	nan_deinit(wpa_s->nan);
 	os_free(wpa_s->nan_disallowed_freqs.range);
 	os_memset(&wpa_s->nan_disallowed_freqs, 0,
@@ -1521,9 +1809,22 @@ void wpas_nan_deinit(struct wpa_supplicant *wpa_s)
 }
 
 
+/**
+ * wpas_nan_deinit_pik_cache - Free the NAN pairwise identity cache
+ * @wpa_s: Interface data
+ *
+ * Called on interface removal; unlike NAN deinit, which keeps the cache.
+ */
+void wpas_nan_deinit_pik_cache(struct wpa_supplicant *wpa_s)
+{
+	nan_pik_cache_deinit(wpa_s->nan_pik_cache);
+	wpa_s->nan_pik_cache = NULL;
+}
+
+
 static bool wpas_nan_ready(struct wpa_supplicant *wpa_s)
 {
-	return wpa_s->nan_mgmt && wpa_s->nan && wpa_s->nan_de &&
+	return wpa_s->nan && wpa_s->nan_de &&
 		wpa_s->wpa_state != WPA_INTERFACE_DISABLED;
 }
 
@@ -1535,13 +1836,67 @@ static bool wpas_nan_ndp_allowed(struct wpa_supplicant *wpa_s)
 }
 
 
+/*
+ * Instant communication requires advertising the active services in the
+ * Discovery Beacons
+ */
+static struct wpabuf * wpas_nan_set_extra_attrs(struct wpa_supplicant *wpa_s)
+{
+	struct nan_cluster_config *config = &wpa_s->nan_cluster_config;
+	struct wpabuf *attrs;
+
+	config->extra_nan_attrs = NULL;
+	config->extra_nan_attrs_len = 0;
+
+	if (!config->instant_comm)
+		return NULL;
+
+	attrs = nan_de_get_service_id_attrs(wpa_s->nan_de);
+	if (attrs) {
+		config->extra_nan_attrs = wpabuf_head(attrs);
+		config->extra_nan_attrs_len = wpabuf_len(attrs);
+	}
+
+	return attrs;
+}
+
+
+static void wpas_nan_clear_extra_attrs(struct wpa_supplicant *wpa_s,
+				       struct wpabuf *attrs)
+{
+	struct nan_cluster_config *config = &wpa_s->nan_cluster_config;
+
+	config->extra_nan_attrs = NULL;
+	config->extra_nan_attrs_len = 0;
+	wpabuf_free(attrs);
+}
+
+
+static void wpas_nan_update_conf_timeout(void *eloop_ctx, void *timeout_ctx)
+{
+	struct wpa_supplicant *wpa_s = eloop_ctx;
+
+	wpas_nan_update_conf(wpa_s);
+}
+
+
 /* Join a cluster using current configuration */
 int wpas_nan_start(struct wpa_supplicant *wpa_s)
 {
+	int ret;
+	struct wpabuf *attrs;
+
 	if (!wpas_nan_ready(wpa_s))
 		return -1;
 
-	return nan_start(wpa_s->nan, &wpa_s->nan_cluster_config);
+	/* The configuration used here supersedes a pending update */
+	eloop_cancel_timeout(wpas_nan_update_conf_timeout, wpa_s, NULL);
+
+	attrs = wpas_nan_set_extra_attrs(wpa_s);
+	ret = nan_start(wpa_s->nan, &wpa_s->nan_cluster_config);
+	wpas_nan_clear_extra_attrs(wpa_s, attrs);
+
+	return ret;
 }
 
 
@@ -1716,15 +2071,172 @@ out:
 }
 
 
+/*
+ * NAN_SET <name> <0|1> for the local Connection Management capabilities in
+ * @cm_capa. Only the capabilities supported by the implementation can be
+ * enabled. The change applies to the frames sent and the Connection
+ * Management procedures started after the command.
+ */
+static int wpas_nan_set_cm_capa(struct wpa_supplicant *wpa_s, const char *name,
+				const char *param, u8 cm_capa)
+{
+	int val = atoi(param);
+
+	if (val < 0 || val > 1) {
+		wpa_printf(MSG_INFO, "NAN: Invalid value for %s", name);
+		return -1;
+	}
+
+	if (!wpa_s->nan) {
+		wpa_printf(MSG_DEBUG, "NAN: NAN not started, cannot set %s",
+			   name);
+		return -1;
+	}
+
+	if (val) {
+		cm_capa &= wpas_nan_cm_capa(wpa_s);
+		if (!cm_capa) {
+			wpa_printf(MSG_INFO, "NAN: %s not supported", name);
+			return -1;
+		}
+	}
+
+	nan_set_cm_capa(wpa_s->nan, cm_capa, val);
+	return 0;
+}
+
+
+/* NAN_SET parameters for the local Connection Management capabilities */
+static const struct {
+	const char *name;
+	u8 capa;
+} wpas_nan_cm_capa_params[] = {
+	{ "connection_mgmt", NAN_DEV_CAPA_EXT_INFO_2_CM_MASK },
+	{ "default_ka", NAN_DEV_CAPA_EXT_INFO_2_CM_DEFAULT_KA },
+	{ "deauth_sa_query", NAN_DEV_CAPA_EXT_INFO_2_CM_DEAUTH_SA_QUERY },
+	{ "ndtk_rekey", NAN_DEV_CAPA_EXT_INFO_2_CM_NDTK_REKEY },
+	{ "termination_notif", NAN_DEV_CAPA_EXT_INFO_2_CM_TERM_NOTIF },
+};
+
+
+/* Connection Management capabilities of a NAN_SET parameter; 0 if none */
+static u8 wpas_nan_cm_capa_param(const char *name)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(wpas_nan_cm_capa_params); i++) {
+		if (os_strcmp(wpas_nan_cm_capa_params[i].name, name) == 0)
+			return wpas_nan_cm_capa_params[i].capa;
+	}
+
+	return 0;
+}
+
+
 int wpas_nan_set(struct wpa_supplicant *wpa_s, char *cmd)
 {
 	struct nan_cluster_config *config = &wpa_s->nan_cluster_config;
+	struct nan_data *nan = wpa_s->nan;
 	char *param = os_strchr(cmd, ' ');
+	u8 cm_capa;
 
 	if (!param)
 		return -1;
 
 	*param++ = '\0';
+
+	if (os_strcmp("self_nik", cmd) == 0 ||
+	    os_strcmp("peer_nik", cmd) == 0 ||
+	    os_strcmp("group_nik", cmd) == 0) {
+		char *token, *context = NULL;
+		char *tmp = os_strdup(param);
+		enum nan_nik_type nik_type;
+		bool possessed_nik = false;
+		char *pos, *assoc_nik_pos;
+		u8 assoc_nik[NAN_NIK_LEN];
+		bool has_assoc_nik = false;
+
+		if (!tmp)
+			return -1;
+
+		if (os_strcmp("peer_nik", cmd) == 0)
+			nik_type = NAN_NIK_TYPE_PEER;
+		else if (os_strcmp("self_nik", cmd) == 0)
+			nik_type = NAN_NIK_TYPE_SELF;
+		else
+			nik_type = NAN_NIK_TYPE_GROUP;
+
+		assoc_nik_pos = os_strstr(tmp, " associated_nik ");
+		if (assoc_nik_pos) {
+			*assoc_nik_pos = '\0';
+			assoc_nik_pos += sizeof(" associated_nik ") - 1;
+
+			pos = os_strchr(assoc_nik_pos, ' ');
+			if (pos) {
+				*pos++ = '\0';
+				possessed_nik = !!atoi(pos);
+			}
+
+			if (os_strlen(assoc_nik_pos) != NAN_NIK_LEN * 2 ||
+			    hexstr2bin(assoc_nik_pos, assoc_nik,
+				       NAN_NIK_LEN) < 0) {
+				wpa_printf(MSG_DEBUG,
+					   "NAN: Invalid associated_nik item");
+				os_free(tmp);
+				return -1;
+			}
+			has_assoc_nik = true;
+		} else {
+			pos = os_strrchr(tmp, ' ');
+			if (pos) {
+				*pos++ = '\0';
+				possessed_nik = !!atoi(pos);
+			}
+		}
+
+		for (token = str_token(tmp, ",", &context); token;
+		     token = str_token(NULL, ",", &context)) {
+			u8 nik[NAN_NIK_LEN];
+			int res;
+
+			if (os_strlen(token) != NAN_NIK_LEN * 2 ||
+			    hexstr2bin(token, nik, NAN_NIK_LEN) < 0) {
+				wpa_printf(MSG_DEBUG, "NAN: Invalid nik item");
+				os_free(tmp);
+				forced_memzero(assoc_nik, NAN_NIK_LEN);
+				return -1;
+			}
+
+			res = nan_add_nik(nan, nik, nik_type, possessed_nik);
+			if (res < 0) {
+				wpa_printf(MSG_DEBUG,
+					   "NAN: Failed to add NIK entry");
+				os_free(tmp);
+				forced_memzero(nik, NAN_NIK_LEN);
+				forced_memzero(assoc_nik, NAN_NIK_LEN);
+				return -1;
+			}
+
+			if (nik_type == NAN_NIK_TYPE_GROUP && possessed_nik)
+				nan_set_gntag_discovery_active(nan, true);
+
+			if (has_assoc_nik && (nik_type == NAN_NIK_TYPE_PEER ||
+					      nik_type == NAN_NIK_TYPE_GROUP) &&
+			    nan_add_assoc_self_nik(nan, nik_type, nik,
+						   assoc_nik) < 0) {
+				wpa_printf(MSG_DEBUG,
+					   "NAN: Failed to add associated self NIK entry");
+				os_free(tmp);
+				forced_memzero(nik, NAN_NIK_LEN);
+				forced_memzero(assoc_nik, NAN_NIK_LEN);
+				return -1;
+			}
+			forced_memzero(nik, NAN_NIK_LEN);
+		}
+		os_free(tmp);
+		forced_memzero(assoc_nik, NAN_NIK_LEN);
+		return 0;
+	}
 
 #define NAN_PARSE_INT(_str, _min, _max)				     \
 	if (os_strcmp(#_str, cmd) == 0) {			     \
@@ -1764,12 +2276,41 @@ int wpas_nan_set(struct wpa_supplicant *wpa_s, char *cmd)
 		return 0;						\
 	}
 
-	/* 0 and 255 are reserved */
-	NAN_PARSE_INT(master_pref, 1, 254);
-	NAN_PARSE_INT(dual_band, 0, 1);
+	/* Wi-Fi Aware R5, Section 3.3.3: 1 and 255 are testing-only values. */
+#ifdef CONFIG_TESTING_OPTIONS
+	NAN_PARSE_INT(master_pref, 1, 255);
+#else /* CONFIG_TESTING_OPTIONS */
+	NAN_PARSE_INT(master_pref, 2, 254);
+#endif /* CONFIG_TESTING_OPTIONS */
+
+	if (os_strcmp("dual_band", cmd) == 0) {
+		int val = atoi(param);
+		u8 supported_bands;
+
+		if (val < 0 || val > 1) {
+			wpa_printf(MSG_INFO,
+				   "NAN: Invalid value for dual_band");
+			return -1;
+		}
+
+		config->dual_band = val;
+
+		if (nan) {
+			supported_bands = NAN_DEV_CAPA_SBAND_2G;
+			if (val &&
+			    (wpa_s->nan_capa.drv_flags &
+			     WPA_DRIVER_FLAGS_NAN_SUPPORT_DUAL_BAND))
+				supported_bands |= NAN_DEV_CAPA_SBAND_5G;
+			nan_set_supported_bands(nan, supported_bands);
+		}
+
+		return 0;
+	}
+
 	NAN_PARSE_INT(scan_period, 0, 0xffff);
 	NAN_PARSE_INT(scan_dwell_time, 10, 150);
 	NAN_PARSE_INT(discovery_beacon_interval, 50, 200);
+	NAN_PARSE_INT(instant_comm, 0, 1);
 
 	NAN_PARSE_BAND(low_band_cfg);
 	NAN_PARSE_BAND(high_band_cfg);
@@ -1858,8 +2399,11 @@ int wpas_nan_set(struct wpa_supplicant *wpa_s, char *cmd)
 	NAN_PARSE_PAIRING_BOOL(pairing_setup);
 	NAN_PARSE_PAIRING_BOOL(npk_caching);
 	NAN_PARSE_PAIRING_BOOL(pairing_verification);
+	NAN_PARSE_PAIRING_BOOL(pik_caching);
 	NAN_PARSE_PAIRING_INT(cipher_suites,
 			      NAN_PAIRING_PASN_128 | NAN_PAIRING_PASN_256);
+	NAN_PARSE_PAIRING_INT(extended_pkbst_method,
+			      NAN_PBEA_PKBST_ONE_WAY | NAN_PBEA_PKBST_MUTUAL);
 #undef NAN_PARSE_PAIRING_BOOL
 #undef NAN_PARSE_PAIRING_INT
 
@@ -1887,6 +2431,65 @@ int wpas_nan_set(struct wpa_supplicant *wpa_s, char *cmd)
 		}
 
 		return nan_pairing_set_nik_lifetime(wpa_s->nan, lifetime);
+	}
+
+	if (os_strcmp("self_pkr", cmd) == 0) {
+		struct wpabuf *blob = wpabuf_parse_bin(param);
+		int res;
+
+		if (!blob)
+			return -1;
+		res = nan_pairing_set_self_pkr(wpa_s->nan, wpabuf_head(blob),
+					       wpabuf_len(blob));
+		wpabuf_free(blob);
+		return res;
+	}
+
+	if (os_strcmp("self_isk", cmd) == 0) {
+		struct wpabuf *isk = wpabuf_parse_bin(param);
+		int res;
+
+		if (!isk)
+			return -1;
+		res = nan_pairing_set_self_isk(wpa_s->nan, wpabuf_head(isk),
+					       wpabuf_len(isk));
+		wpabuf_clear_free(isk);
+		return res;
+	}
+
+	if (os_strcmp("peer_pkr", cmd) == 0) {
+		struct wpabuf *blob;
+		u8 addr[ETH_ALEN];
+		const u8 *peer = NULL;
+		int res;
+
+		/* [<peer NMI> ]<PKR blob> */
+		if (hwaddr_aton(param, addr) == 0 && param[17] == ' ') {
+			peer = addr;
+			param += 18;
+		}
+		blob = wpabuf_parse_bin(param);
+		if (!blob)
+			return -1;
+		res = nan_pairing_set_peer_pkr(wpa_s->nan, peer,
+					       wpabuf_head(blob),
+					       wpabuf_len(blob));
+		wpabuf_free(blob);
+		return res;
+	}
+
+	if (os_strcmp("generate_self_pkr", cmd) == 0) {
+		int res;
+
+		if (atoi(param) != 1)
+			return -1;
+		res = nan_pairing_generate_self_pkr(wpa_s->nan);
+		if (res < 0)
+			return res;
+		/* Provision the initial PKR for one-time PKBST use. */
+		nan_pairing_set_pkr_op_ctrl(wpa_s->nan,
+					    NAN_PKR_OP_CTRL_ONE_TIME_USE);
+		return 0;
 	}
 #endif /* CONFIG_PASN */
 
@@ -1935,9 +2538,23 @@ int wpas_nan_set(struct wpa_supplicant *wpa_s, char *cmd)
 		return 0;
 	}
 
+	/*
+	 * NAN_SET <connection_mgmt|default_ka|deauth_sa_query|ndtk_rekey|
+	 *	    termination_notif> <0|1>
+	 *
+	 * Enable or disable all the local Connection Management capabilities
+	 * (connection_mgmt) or a single one without changing the others.
+	 */
+	cm_capa = wpas_nan_cm_capa_param(cmd);
+	if (cm_capa)
+		return wpas_nan_set_cm_capa(wpa_s, cmd, param, cm_capa);
+
 #ifdef CONFIG_TESTING_OPTIONS
 	if (os_strcmp("tx_mcast_follow_up_prot", cmd) == 0) {
 		bool val = !!atoi(param);
+
+		if (!wpa_s->nan_de)
+			return -1;
 
 		nan_de_set_tx_mcast_follow_up_prot(wpa_s->nan_de, val);
 		return 0;
@@ -1945,6 +2562,22 @@ int wpas_nan_set(struct wpa_supplicant *wpa_s, char *cmd)
 
 	if (os_strcmp("force_conditional_sched", cmd) == 0) {
 		wpa_s->nan_force_conditional_sched = !!atoi(param);
+		return 0;
+	}
+
+	if (os_strcmp("test_cluster_id", cmd) == 0) {
+		u8 cluster_id[ETH_ALEN] = { 0x50, 0x6f, 0x9a, 0x01, 0, 0 };
+
+		if (os_strlen(param) != 4 ||
+		    hexstr2bin(param, &cluster_id[4], 2) < 0) {
+			wpa_printf(MSG_INFO, "NAN: Invalid cluster ID");
+			return -1;
+		}
+
+		if (!wpa_s->nan_de)
+			return -1;
+
+		nan_de_set_cluster_id(wpa_s->nan_de, cluster_id);
 		return 0;
 	}
 #endif /* CONFIG_TESTING_OPTIONS */
@@ -1956,18 +2589,62 @@ int wpas_nan_set(struct wpa_supplicant *wpa_s, char *cmd)
 						   max_ndl_idle_period);
 	}
 
+	if (os_strcmp("ndpe", cmd) == 0) {
+		int val = atoi(param);
+
+		if (val < 0 || val > 1) {
+			wpa_printf(MSG_INFO, "NAN: Invalid value for ndpe");
+			return -1;
+		}
+
+		if (!nan) {
+			wpa_printf(MSG_DEBUG,
+				   "NAN: NAN not started, cannot set ndpe");
+			return -1;
+		}
+
+		nan_set_ndpe_support(nan, !!val);
+
+		return 0;
+	}
+
 	wpa_printf(MSG_INFO, "NAN: Unknown NAN_SET cmd='%s'", cmd);
 	return -1;
 }
 
 
+/*
+ * The active services are advertised when instant communication is used
+ */
+static void wpas_nan_services_changed(struct wpa_supplicant *wpa_s)
+{
+	if (!wpa_s->nan_cluster_config.instant_comm)
+		return;
+
+	/* Coalesce the updates and avoid reentrancy from the DE callbacks */
+	eloop_cancel_timeout(wpas_nan_update_conf_timeout, wpa_s, NULL);
+	eloop_register_timeout(0, 0, wpas_nan_update_conf_timeout, wpa_s, NULL);
+}
+
+
 int wpas_nan_update_conf(struct wpa_supplicant *wpa_s)
 {
+	int ret;
+	struct wpabuf *attrs;
+
 	if (!wpas_nan_ready(wpa_s))
 		return -1;
 
 	wpa_printf(MSG_DEBUG, "NAN: Update NAN configuration");
-	return nan_update_config(wpa_s->nan, &wpa_s->nan_cluster_config);
+
+	/* An explicit update supersedes a pending one */
+	eloop_cancel_timeout(wpas_nan_update_conf_timeout, wpa_s, NULL);
+
+	attrs = wpas_nan_set_extra_attrs(wpa_s);
+	ret = nan_update_config(wpa_s->nan, &wpa_s->nan_cluster_config);
+	wpas_nan_clear_extra_attrs(wpa_s, attrs);
+
+	return ret;
 }
 
 
@@ -2106,7 +2783,7 @@ static void wpas_nan_update_local_schedule(struct wpa_supplicant *wpa_s)
 
 /* Parse format NAN_SCHED_CONFIG_MAP map_id=<id> [freq:bitmap_hex]..
  * If no bitmaps provided - clear the map */
-int wpas_nan_sched_config_map(struct wpa_supplicant *wpa_s, const char *cmd)
+int wpas_nan_sched_config_map(struct wpa_supplicant *wpa_s, char *cmd)
 {
 	struct nan_schedule_config *sched_cfg = &wpa_s->nan_sched_update.sched;
 	struct nan_schedule_config old_sched_cfg;
@@ -2382,6 +3059,15 @@ int wpas_nan_sched_config_map(struct wpa_supplicant *wpa_s, const char *cmd)
 			  sizeof(*sched_cfg));
 		os_memset(sched_cfg, 0, sizeof(*sched_cfg));
 		wpas_nan_update_local_schedule(wpa_s);
+
+		/*
+		 * Notify about schedule update completion also for the
+		 * non-deferred case. For deferred updates the driver will
+		 * generate the event. This allows the user to unconditionally
+		 * wait for the event after configuring the schedule.
+		 */
+		eloop_register_timeout(0, 0, wpas_nan_sched_update_done_timeout,
+				       wpa_s, NULL);
 	}
 
 	/* Update CDW overwrite map_id for the specified band */
@@ -2404,6 +3090,7 @@ static struct wpabuf * wpas_nan_build_ndp_elems(struct wpa_supplicant *wpa_s)
 {
 	struct ieee80211_ht_capabilities *ht_cap;
 	struct ieee80211_vht_capabilities *vht_cap;
+	u8 he_mcs_nss_size = 0, he_ppet_size = 0;
 	size_t len;
 	struct wpabuf *buf;
 
@@ -2411,6 +3098,19 @@ static struct wpabuf * wpas_nan_build_ndp_elems(struct wpa_supplicant *wpa_s)
 	len = 2 + sizeof(struct ieee80211_ht_capabilities);
 	if (wpa_s->nan_capa.vht_valid)
 		len += 2 + sizeof(struct ieee80211_vht_capabilities);
+
+	if (wpa_s->nan_capa.vht_valid && wpa_s->nan_capa.he_valid) {
+		he_mcs_nss_size =
+			ieee80211_he_mcs_set_size(
+				wpa_s->nan_capa.he_capab.phy_cap);
+		he_ppet_size =
+			ieee80211_he_ppet_size(
+				wpa_s->nan_capa.he_capab.ppet[0],
+				wpa_s->nan_capa.he_capab.phy_cap);
+
+		len += 3 + IEEE80211_HE_CAPAB_MIN_LEN + he_mcs_nss_size +
+		       he_ppet_size;
+	}
 
 	buf = wpabuf_alloc(len);
 	if (!buf)
@@ -2436,7 +3136,20 @@ static struct wpabuf * wpas_nan_build_ndp_elems(struct wpa_supplicant *wpa_s)
 		  wpa_s->nan_capa.vht_mcs_set,
 		  sizeof(vht_cap->vht_supported_mcs_set));
 
-	/* TODO: Add HE capabilities */
+	if (!wpa_s->nan_capa.he_valid)
+		return buf;
+
+	wpabuf_put_u8(buf, WLAN_EID_EXTENSION);
+	wpabuf_put_u8(buf, 1 + IEEE80211_HE_CAPAB_MIN_LEN + he_mcs_nss_size +
+		      he_ppet_size);
+	wpabuf_put_u8(buf, WLAN_EID_EXT_HE_CAPABILITIES);
+	wpabuf_put_data(buf, wpa_s->nan_capa.he_capab.mac_cap,
+			sizeof(wpa_s->nan_capa.he_capab.mac_cap));
+	wpabuf_put_data(buf, wpa_s->nan_capa.he_capab.phy_cap,
+			sizeof(wpa_s->nan_capa.he_capab.phy_cap));
+	wpabuf_put_data(buf, &wpa_s->nan_capa.he_capab.mcs, he_mcs_nss_size);
+	wpabuf_put_data(buf, &wpa_s->nan_capa.he_capab.ppet, he_ppet_size);
+
 	return buf;
 }
 
@@ -2485,7 +3198,7 @@ wpas_nan_fill_ndp_schedule_chan(struct wpa_supplicant *wpa_s,
 #endif /* CONFIG_TESTING_OPTIONS */
 
 	tbm->duration = wpa_s->nan_capa.slot_duration >> 5;
-	tbm->period = ffs(wpa_s->nan_capa.schedule_period) - 7;
+	tbm->period = os_ffs(wpa_s->nan_capa.schedule_period) - 7;
 	tbm->offset = 0;
 	tbm->len = bitmap_len;
 	os_memcpy(tbm->bitmap, bitmap_data, bitmap_len);
@@ -2886,6 +3599,11 @@ int wpas_nan_ndp_request(struct wpa_supplicant *wpa_s, char *cmd)
 	if (!wpas_nan_ndp_allowed(wpa_s))
 		return -1;
 
+	if (wpa_s->nan_sched_update.sched.deferred) {
+		wpa_printf(MSG_INFO, "NAN: Local schedule update is pending");
+		return -1;
+	}
+
 	ndp.type = NAN_NDP_ACTION_REQ;
 	ndp.qos.min_slots = NAN_QOS_MIN_SLOTS_NO_PREF;
 	ndp.qos.max_latency = NAN_QOS_MAX_LATENCY_NO_PREF;
@@ -3120,6 +3838,11 @@ int wpas_nan_ndp_response(struct wpa_supplicant *wpa_s, char *cmd)
 
 	if (!wpas_nan_ndp_allowed(wpa_s))
 		return -1;
+
+	if (wpa_s->nan_sched_update.sched.deferred) {
+		wpa_printf(MSG_INFO, "NAN: Local schedule update is pending");
+		return -1;
+	}
 
 	os_memset(&ndp, 0, sizeof(ndp));
 
@@ -3463,12 +4186,12 @@ static int wpas_nan_append_ik_info(char *reply, size_t reply_size,
 
 
 /* Format: NAN_PEER_INFO <addr>
- * <schedule|potential|capa|bootstrap|pairing> [map_id] */
+ * <schedule|potential|capa|bootstrap|pairing|cm> [map_id] */
 int wpas_nan_peer_info(struct wpa_supplicant *wpa_s, const char *cmd,
 		       char *reply, size_t reply_size)
 {
 	u8 addr[ETH_ALEN];
-	char *pos;
+	const char *pos;
 	int ret = 0;
 
 	if (!wpas_nan_ready(wpa_s))
@@ -3512,7 +4235,7 @@ int wpas_nan_peer_info(struct wpa_supplicant *wpa_s, const char *cmd,
 		int map_id = 0;
 		const struct nan_device_capabilities *capa;
 		int written = 0;
-		char *m;
+		const char *m;
 
 		m = os_strchr(pos + 1, ' ');
 		if (m)
@@ -3602,12 +4325,23 @@ int wpas_nan_peer_info(struct wpa_supplicant *wpa_s, const char *cmd,
 				   MAC2STR(addr));
 			return -1;
 		}
+	} else if (os_strcmp(pos + 1, "cm") == 0) {
+		ret = nan_cm_peer_info(wpa_s->nan, addr, reply, reply_size);
 	} else {
 		wpa_printf(MSG_INFO, "NAN: Unknown info type: %s", pos + 1);
 		ret = -1;
 	}
 
 	return ret;
+}
+
+
+void wpas_nan_flush_niks(struct wpa_supplicant *wpa_s)
+{
+	if (!wpas_nan_ready(wpa_s))
+		return;
+
+	nan_flush_niks(wpa_s->nan);
 }
 
 
@@ -3624,12 +4358,25 @@ int wpas_nan_bootstrap_request(struct wpa_supplicant *wpa_s, char *cmd)
 	u16 bootstrap_method = 0;
 	bool auth = false;
 
-	if (!wpas_nan_ndp_allowed(wpa_s))
+	if (wpa_s->nan_sched_update.sched.deferred) {
+		wpa_printf(MSG_INFO, "NAN: Local schedule update is pending");
 		return -1;
+	}
 
 	/* Parse peer address first */
 	if (hwaddr_aton(cmd, peer_nmi) < 0)
 		return -1;
+
+	if (!wpas_nan_ndp_allowed(wpa_s)) {
+		/* Peer has no shared cluster; NDP guard does not apply. */
+		if (!nan_peer_no_shared_cluster(wpa_s->nan, peer_nmi)) {
+			wpa_printf(MSG_DEBUG,
+				   "NAN: NAN_BOOTSTRAP: NDP not allowed, rejecting");
+			return -1;
+		}
+		wpa_printf(MSG_DEBUG,
+			   "NAN: NAN_BOOTSTRAP: Allowing bootstrap for non-cluster device");
+	}
 
 	/* Move past the peer_mac address */
 	pos = os_strchr(cmd, ' ');
@@ -3645,7 +4392,7 @@ int wpas_nan_bootstrap_request(struct wpa_supplicant *wpa_s, char *cmd)
 			continue;
 
 		if (os_strncmp(token, "method=", 7) == 0) {
-			bootstrap_method = atoi(token + 7);
+			bootstrap_method = strtol(token + 7, NULL, 0);
 			continue;
 		}
 
@@ -3687,13 +4434,46 @@ int wpas_nan_bootstrap_reset(struct wpa_supplicant *wpa_s, char *cmd)
 {
 	u8 peer_nmi[ETH_ALEN];
 
-	if (!wpas_nan_ndp_allowed(wpa_s))
-		return -1;
-
 	if (hwaddr_aton(cmd, peer_nmi) < 0)
 		return -1;
 
+	if (!wpas_nan_ndp_allowed(wpa_s)) {
+		/* Peer has no shared cluster; NDP guard does not apply. */
+		if (!nan_peer_no_shared_cluster(wpa_s->nan, peer_nmi)) {
+			wpa_printf(MSG_DEBUG,
+				   "NAN: NAN_BOOTSTRAP_RESET: NDP not allowed, rejecting");
+			return -1;
+		}
+		wpa_printf(MSG_DEBUG,
+			   "NAN: NAN_BOOTSTRAP_RESET: Allowing reset for non-cluster device");
+	}
+
 	return nan_bootstrap_peer_reset(wpa_s->nan, peer_nmi);
+}
+
+
+static void wpas_nan_add_conn_capa_attr(struct wpa_supplicant *wpa_s,
+					struct wpabuf *buf)
+{
+	u16 conn_capa = 0;
+
+	if (wpa_s->drv_flags & WPA_DRIVER_FLAGS_P2P_CAPABLE)
+		conn_capa |= NAN_CONN_CAPA_WIFI_DIRECT;
+	if (wpa_s->global->p2p)
+		conn_capa |= NAN_CONN_CAPA_P2PS;
+	if (wpa_s->drv_flags & WPA_DRIVER_FLAGS_TDLS_SUPPORT)
+		conn_capa |= NAN_CONN_CAPA_TDLS;
+	if (wpa_s->wpa_state == WPA_COMPLETED &&
+	    wpa_s->current_ssid &&
+	    wpa_s->current_ssid->mode == WPAS_MODE_INFRA)
+		conn_capa |= NAN_CONN_CAPA_WLAN_INFRA;
+	if (wpa_s->drv_flags & WPA_DRIVER_FLAGS_IBSS)
+		conn_capa |= NAN_CONN_CAPA_IBSS;
+	if (wpa_s->drv_flags & WPA_DRIVER_FLAGS_MESH)
+		conn_capa |= NAN_CONN_CAPA_MESH;
+	wpa_printf(MSG_DEBUG,
+		   "NAN: Connection capability bitmap=0x%04x", conn_capa);
+	nan_add_conn_capa_attr(buf, conn_capa);
 }
 
 
@@ -3704,16 +4484,20 @@ static void wpas_nan_de_add_extra_attrs(void *ctx, struct wpabuf *buf)
 	u32 map_ids = (BIT(wpa_s->nan_capa.num_radios) - 1) << 1;
 	int i;
 
+	if (wpa_s->nan) {
+		nan_add_dev_capa_attr(wpa_s->nan, buf);
+		nan_pairing_add_attrs(wpa_s->nan, buf);
+		wpas_nan_add_conn_capa_attr(wpa_s, buf);
+	}
+
 	if (!wpas_nan_ndp_allowed(wpa_s) || !map_ids)
 		return;
 
 	wpas_nan_fill_ndp_schedule(wpa_s, &sched);
-	nan_add_dev_capa_attr(wpa_s->nan, buf);
 	nan_convert_sched_to_avail_attrs(wpa_s->nan,
 					 wpa_s->schedule_sequence_id,
 					 map_ids, sched.n_chans,
 					 sched.chans, buf, true);
-	nan_pairing_add_attrs(wpa_s->nan, buf);
 
 	if (!wpa_s->nan_ulw_attr)
 		return;
@@ -3725,6 +4509,47 @@ static void wpas_nan_de_add_extra_attrs(void *ctx, struct wpabuf *buf)
 			break;
 		}
 	}
+}
+
+
+static bool wpas_nan_resolve_pntag(void *ctx, const u8 *peer_addr,
+				   const u8 *nonce, const u8 *tag, u8 *pik)
+{
+	struct wpa_supplicant *wpa_s = ctx;
+
+	return nan_pik_resolve_tag(wpa_s->nan, peer_addr, nonce, tag, pik);
+}
+
+
+static int wpas_irsa_get_nonce_tag_tlv(void *ctx, u8 *irsa_nonce,
+				       u8 **irsa_tag_tlv,
+				       u16 *irsa_tag_tlv_len, bool is_publisher)
+{
+	struct wpa_supplicant *wpa_s = ctx;
+
+	if (!wpa_s || !wpa_s->nan)
+		return -1;
+
+	return nan_irsa_get_nonce_tag_tlv(wpa_s->nan, irsa_nonce, irsa_tag_tlv,
+					  irsa_tag_tlv_len, is_publisher);
+}
+
+
+static void wpas_rsia_get_rsids(void *ctx, const u8 *service_id,
+				const u8 *irsa_tag_tlv,
+				u16 irsa_tag_tlv_len, u8 *rsid_num,
+				u8 **rsid_list, u8 *rsid_list_len,
+				bool is_unicast, bool *has_zero_rsid)
+{
+	struct wpa_supplicant *wpa_s = ctx;
+
+	if (!wpa_s || !wpa_s->nan || !service_id || !rsid_num || !rsid_list ||
+	    !rsid_list_len)
+		return;
+
+	nan_rsia_get_rsids(wpa_s->nan, service_id, irsa_tag_tlv,
+			   irsa_tag_tlv_len, rsid_num, rsid_list,
+			   rsid_list_len, is_unicast, has_zero_rsid);
 }
 
 
@@ -3813,7 +4638,7 @@ void wpas_nan_ulw_update(struct wpa_supplicant *wpa_s,
 void wpas_nan_chan_evacuation(struct wpa_supplicant *wpa_s,
 			      const struct nan_chan_evacuation_info *info)
 {
-	size_t map_id, i;
+	size_t i, j;
 	int freq = info->freq;
 
 	if (!wpas_nan_ready(wpa_s))
@@ -3822,15 +4647,14 @@ void wpas_nan_chan_evacuation(struct wpa_supplicant *wpa_s,
 	wpa_printf(MSG_DEBUG, "NAN: Channel evacuation notification freq=%d",
 		   freq);
 
-	for (map_id = 0; map_id < MAX_NAN_RADIOS; map_id++) {
-		struct nan_schedule_config *sched =
-			&wpa_s->nan_sched[map_id];
+	for (i = 0; i < MAX_NAN_RADIOS; i++) {
+		struct nan_schedule_config *sched = &wpa_s->nan_sched[i];
 
-		for (i = 0; i < sched->num_channels; i++) {
-			if (sched->channels[i].freq != freq)
+		for (j = 0; j < sched->num_channels; j++) {
+			if (sched->channels[j].freq != freq)
 				continue;
 
-			wpas_notify_nan_chan_evacuation(wpa_s, map_id, freq);
+			wpas_notify_nan_chan_evacuation(wpa_s, i + 1, freq);
 			break;
 		}
 	}
@@ -3873,18 +4697,34 @@ static int wpas_nan_pasn_update_station(struct wpa_supplicant *wpa_s,
  */
 int wpas_nan_pair(struct wpa_supplicant *wpa_s, const u8 *peer_addr,
 		  u8 auth_mode, int cipher, int handle, u8 peer_instance_id,
-		  bool responder, const char *password)
+		  bool responder, const char *password,
+		  bool auto_nik_exchange)
 {
 	int ret;
 	struct nan_schedule sched;
 
-	if (!wpas_nan_ndp_allowed(wpa_s))
-		return -1;
+	if (nan_peer_no_shared_cluster(wpa_s->nan, peer_addr)) {
+		wpa_printf(MSG_DEBUG, "NAN: Non-cluster (USD) pairing path");
 
+		return nan_pairing_initiate_pasn_auth(wpa_s->nan, peer_addr,
+						      auth_mode, cipher, handle,
+						      peer_instance_id,
+						      responder, password,
+						      NULL, auto_nik_exchange);
+	}
+
+	if (!wpas_nan_ndp_allowed(wpa_s)) {
+		wpa_printf(MSG_DEBUG,
+			   "NAN: NDP not allowed for clustered peer - rejecting");
+		return -1;
+	}
+
+	/* Clustered / NDP-capable path */
 	wpas_nan_fill_ndp_schedule(wpa_s, &sched);
 	ret = nan_pairing_initiate_pasn_auth(wpa_s->nan, peer_addr, auth_mode,
 					     cipher, handle, peer_instance_id,
-					     responder, password, &sched);
+					     responder, password, &sched,
+					     auto_nik_exchange);
 	if (!ret)
 		ret = wpas_nan_pasn_update_station(wpa_s, peer_addr);
 	else
@@ -3899,6 +4739,7 @@ int wpas_nan_pair(struct wpa_supplicant *wpa_s, const u8 *peer_addr,
  * Format: NAN_PAIR <peer_nmi> <handle=<id>>
  *	<peer_instance_id=<id>> <auth=<0|1|2>> <cipher=<CCMP|GCMP-256>>
  *	[responder] [password=<password>|pwd_hex=<hex>]
+ *	[auto_nik_exchange=<0|1>]
  */
 int wpas_nan_pairing_start(struct wpa_supplicant *wpa_s, char *cmd)
 {
@@ -3911,7 +4752,14 @@ int wpas_nan_pairing_start(struct wpa_supplicant *wpa_s, char *cmd)
 	char *password = NULL, *password_hex = NULL;
 	char *password_decoded = NULL;
 	bool responder = false;
+	bool auto_nik_exchange = true;
 	char *pos;
+
+	if (wpa_s->nan_sched_update.sched.deferred) {
+		wpa_printf(MSG_INFO,
+			   "NAN: Local schedule update is pending");
+		return -1;
+	}
 
 	/* Parse peer address first */
 	if (hwaddr_aton(cmd, addr) < 0)
@@ -3953,6 +4801,8 @@ int wpas_nan_pairing_start(struct wpa_supplicant *wpa_s, char *cmd)
 			password = token + 9;
 		} else if (os_strncmp(token, "pwd_hex=", 8) == 0) {
 			password_hex = token + 8;
+		} else if (os_strncmp(token, "auto_nik_exchange=", 18) == 0) {
+			auto_nik_exchange = atoi(token + 18) != 0;
 		} else {
 			wpa_printf(MSG_INFO,
 				   "NAN_PAIR: Invalid parameter: '%s'",
@@ -3991,7 +4841,8 @@ int wpas_nan_pairing_start(struct wpa_supplicant *wpa_s, char *cmd)
 
 	if (wpas_nan_pair(wpa_s, addr, auth_mode, cipher, handle,
 			  peer_instance_id, responder,
-			  password_decoded ? password_decoded : password) < 0) {
+			  password_decoded ? password_decoded : password,
+			  auto_nik_exchange) < 0) {
 		str_clear_free(password_decoded);
 		wpa_printf(MSG_INFO, "NAN_PAIR: Pairing initiation failed");
 		return -1;
@@ -4039,15 +4890,315 @@ int wpas_nan_pairing_abort(struct wpa_supplicant *wpa_s, const char *cmd)
 }
 
 
+/*
+ * Format: NAN_SEND_NIK <peer_nmi>
+ *
+ * Explicitly trigger the deferred NIK follow-up to a peer.
+ */
+int wpas_nan_send_nik(struct wpa_supplicant *wpa_s, const char *cmd)
+{
+	u8 addr[ETH_ALEN];
+
+	if (!wpa_s->nan) {
+		wpa_printf(MSG_INFO, "NAN_SEND_NIK: NAN not initialized");
+		return -1;
+	}
+
+	if (hwaddr_aton(cmd, addr) < 0) {
+		wpa_printf(MSG_INFO,
+			   "NAN_SEND_NIK: Invalid peer address: '%s'", cmd);
+		return -1;
+	}
+
+	if (nan_send_nik_for_peer(wpa_s->nan, addr) < 0) {
+		wpa_printf(MSG_INFO,
+			   "NAN_SEND_NIK: Failed to send NIK to " MACSTR,
+			   MAC2STR(addr));
+		return -1;
+	}
+
+	return 0;
+}
+
+
+/*
+ * NAN_CM_TERMINATE peer_nmi=<addr> sa=<npksa|nm_tksa|nd_tksa>
+ *	[init_ndi=<addr> resp_ndi=<addr>]
+ */
+int wpas_nan_cm_terminate(struct wpa_supplicant *wpa_s, char *cmd)
+{
+	u8 peer_nmi[ETH_ALEN], init_ndi[ETH_ALEN], resp_ndi[ETH_ALEN];
+	bool has_peer = false, has_init = false, has_resp = false;
+	char *token, *context = NULL, *pos;
+	int type = -1;
+
+	if (!wpas_nan_ndp_allowed(wpa_s))
+		return -1;
+
+	while ((token = str_token(cmd, " ", &context))) {
+		pos = os_strchr(token, '=');
+		if (!pos)
+			goto invalid;
+		*pos++ = '\0';
+
+		if (os_strcmp(token, "peer_nmi") == 0) {
+			if (hwaddr_aton(pos, peer_nmi) < 0)
+				goto invalid;
+			has_peer = true;
+		} else if (os_strcmp(token, "init_ndi") == 0) {
+			if (hwaddr_aton(pos, init_ndi) < 0)
+				goto invalid;
+			has_init = true;
+		} else if (os_strcmp(token, "resp_ndi") == 0) {
+			if (hwaddr_aton(pos, resp_ndi) < 0)
+				goto invalid;
+			has_resp = true;
+		} else if (os_strcmp(token, "sa") == 0) {
+			if (os_strcmp(pos, "npksa") == 0)
+				type = NAN_CM_SA_NPKSA;
+			else if (os_strcmp(pos, "nm_tksa") == 0)
+				type = NAN_CM_SA_NM_TKSA;
+			else if (os_strcmp(pos, "nd_tksa") == 0)
+				type = NAN_CM_SA_ND_TKSA;
+			else
+				goto invalid;
+		} else {
+			goto invalid;
+		}
+	}
+
+	if (!has_peer || type < 0 ||
+	    (type == NAN_CM_SA_ND_TKSA && (!has_init || !has_resp))) {
+		wpa_printf(MSG_INFO,
+			   "NAN_CM_TERMINATE: Missing required parameter");
+		return -1;
+	}
+
+	return nan_cm_terminate(wpa_s->nan, peer_nmi, type,
+				has_init ? init_ndi : NULL,
+				has_resp ? resp_ndi : NULL);
+
+invalid:
+	wpa_printf(MSG_INFO, "NAN_CM_TERMINATE: Invalid parameter '%s'",
+		   token);
+	return -1;
+}
+
+
+/* NAN_CM_DEAUTH peer_nmi=<addr> */
+int wpas_nan_cm_deauth(struct wpa_supplicant *wpa_s, const char *cmd)
+{
+	u8 peer_nmi[ETH_ALEN];
+	bool keep_nm_tksa = false;
+
+	if (!wpas_nan_ndp_allowed(wpa_s))
+		return -1;
+
+	if (os_strncmp(cmd, "peer_nmi=", 9) != 0 ||
+	    hwaddr_aton(cmd + 9, peer_nmi) < 0) {
+		wpa_printf(MSG_INFO, "NAN_CM_DEAUTH: Invalid peer_nmi");
+		return -1;
+	}
+
+#ifdef CONFIG_TESTING_OPTIONS
+	/* Send the frame but keep the NM-TKSA to test SA Query */
+	keep_nm_tksa = os_strstr(cmd, " keep_nm_tksa=1") != NULL;
+#endif /* CONFIG_TESTING_OPTIONS */
+
+	return nan_cm_send_deauth(wpa_s->nan, peer_nmi, keep_nm_tksa);
+}
+
+
+/* NAN_CM_REKEY peer_nmi=<addr> init_ndi=<addr> ndp_id=<id> */
+int wpas_nan_cm_rekey(struct wpa_supplicant *wpa_s, char *cmd)
+{
+	u8 peer_nmi[ETH_ALEN], init_ndi[ETH_ALEN];
+	bool has_peer = false, has_init = false;
+	char *token, *context = NULL, *pos;
+	int ndp_id = 0;
+
+	if (!wpas_nan_ndp_allowed(wpa_s))
+		return -1;
+
+	while ((token = str_token(cmd, " ", &context))) {
+		pos = os_strchr(token, '=');
+		if (!pos)
+			goto invalid;
+		*pos++ = '\0';
+
+		if (os_strcmp(token, "peer_nmi") == 0) {
+			if (hwaddr_aton(pos, peer_nmi) < 0)
+				goto invalid;
+			has_peer = true;
+		} else if (os_strcmp(token, "init_ndi") == 0) {
+			if (hwaddr_aton(pos, init_ndi) < 0)
+				goto invalid;
+			has_init = true;
+		} else if (os_strcmp(token, "ndp_id") == 0) {
+			ndp_id = atoi(pos);
+			if (ndp_id < 1 || ndp_id > 255)
+				goto invalid;
+		} else {
+			goto invalid;
+		}
+	}
+
+	if (!has_peer || !has_init || !ndp_id) {
+		wpa_printf(MSG_INFO,
+			   "NAN_CM_REKEY: Missing required parameter");
+		return -1;
+	}
+
+	return nan_cm_rekey(wpa_s->nan, peer_nmi, init_ndi, ndp_id);
+
+invalid:
+	wpa_printf(MSG_INFO, "NAN_CM_REKEY: Invalid parameter '%s'", token);
+	return -1;
+}
+
+
+#ifdef CONFIG_TESTING_OPTIONS
+
+int wpas_nan_get_sae_pairing_tk(struct wpa_supplicant *wpa_s, const char *cmd,
+				char *buf, size_t buflen)
+{
+	u8 peer_nmi[ETH_ALEN];
+	u8 tk[WPA_TK_MAX_LEN];
+	size_t tk_len = 0;
+	int ret;
+
+	if (!wpa_s->nan) {
+		wpa_printf(MSG_DEBUG,
+			   "NAN_GET sae_pairing_tk: NAN not initialized");
+		return -1;
+	}
+
+	if (hwaddr_aton(cmd, peer_nmi)) {
+		wpa_printf(MSG_DEBUG,
+			   "NAN_GET sae_pairing_tk: Invalid peer NMI: '%s'",
+			   cmd);
+		return -1;
+	}
+
+	if (nan_peer_get_pairing_tk(wpa_s->nan, peer_nmi, tk, &tk_len)) {
+		wpa_printf(MSG_DEBUG,
+			   "NAN_GET sae_pairing_tk: No TK for " MACSTR,
+			   MAC2STR(peer_nmi));
+		return -1;
+	}
+
+	ret = wpa_snprintf_hex(buf, buflen, tk, tk_len);
+	forced_memzero(tk, sizeof(tk));
+	return ret;
+}
+
+
+int wpas_nan_get_sae_pairing_pmkid(struct wpa_supplicant *wpa_s,
+				   const char *cmd, char *buf, size_t buflen)
+{
+	u8 peer_nmi[ETH_ALEN];
+	u8 pmkid[PMKID_LEN];
+
+	if (!wpa_s->nan) {
+		wpa_printf(MSG_DEBUG,
+			   "NAN_GET sae_pairing_pmkid: NAN not initialized");
+		return -1;
+	}
+
+	if (hwaddr_aton(cmd, peer_nmi)) {
+		wpa_printf(MSG_DEBUG,
+			   "NAN_GET sae_pairing_pmkid: Invalid peer NMI: '%s'",
+			   cmd);
+		return -1;
+	}
+
+	if (nan_peer_get_pairing_pmkid(wpa_s->nan, peer_nmi, pmkid)) {
+		wpa_printf(MSG_DEBUG,
+			   "NAN_GET sae_pairing_pmkid: No PMKID for " MACSTR,
+			   MAC2STR(peer_nmi));
+		return -1;
+	}
+
+	return wpa_snprintf_hex(buf, buflen, pmkid, PMKID_LEN);
+}
+
+#endif /* CONFIG_TESTING_OPTIONS */
+
+
+/*
+ * NAN_UPDATE_PKR [peer_nmi=<addr>] [generate=1] [send=1]
+ *                    [send_revoked=1] [op_ctrl=<n>]
+ */
+int wpas_nan_update_pkr(struct wpa_supplicant *wpa_s, char *cmd)
+{
+	char *token, *context = NULL;
+	u8 peer_nmi[ETH_ALEN];
+	bool has_peer = false;
+	bool generate_new = false;
+	bool send_new = false;
+	bool send_revoked = false;
+	int op_ctrl = -1;
+	char *tmp;
+
+	if (!wpa_s->nan)
+		return -1;
+
+	tmp = os_strdup(cmd ? cmd : "");
+	if (!tmp)
+		return -1;
+
+	while ((token = str_token(tmp, " ", &context))) {
+		if (os_strncmp(token, "peer_nmi=", 9) == 0) {
+			if (hwaddr_aton(token + 9, peer_nmi) == 0)
+				has_peer = true;
+		} else if (os_strcmp(token, "generate=1") == 0) {
+			generate_new = true;
+		} else if (os_strcmp(token, "send=1") == 0) {
+			send_new = true;
+		} else if (os_strcmp(token, "send_revoked=1") == 0) {
+			send_revoked = true;
+		} else if (os_strncmp(token, "op_ctrl=", 8) == 0) {
+			op_ctrl = (int) strtoul(token + 8, NULL, 0);
+		}
+	}
+	os_free(tmp);
+
+	return nan_update_pkr(wpa_s->nan, has_peer ? peer_nmi : NULL,
+			      generate_new, op_ctrl, send_new,
+			      send_revoked);
+}
+
+
+int wpas_nan_get_self_pkr(struct wpa_supplicant *wpa_s, char *buf,
+			  size_t buflen)
+{
+	struct wpabuf *blob;
+	int ret;
+
+	if (!wpa_s->nan)
+		return -1;
+
+	blob = nan_pairing_get_self_pkr(wpa_s->nan);
+	if (!blob)
+		return -1;
+
+	ret = wpa_snprintf_hex(buf, buflen, wpabuf_head(blob),
+			       wpabuf_len(blob));
+	wpabuf_free(blob);
+	return ret;
+}
+
+
 int wpas_nan_pasn_auth_rx(struct wpa_supplicant *wpa_s,
-			  const struct ieee80211_mgmt *mgmt, size_t len)
+			  const struct ieee80211_mgmt *mgmt, size_t len,
+			  int freq)
 {
 	struct nan_data *nan = wpa_s->nan;
 
-	if (!nan || !wpas_nan_ndp_allowed(wpa_s))
+	if (!wpas_nan_ready(wpa_s))
 		return -1;
 
-	return nan_pairing_auth_rx(nan, mgmt, len);
+	return nan_pairing_auth_rx(nan, mgmt, len, freq);
 }
 
 #endif /* CONFIG_PASN */
@@ -4106,6 +5257,7 @@ struct wpas_nan_usd_tx_work {
 	u8 src[ETH_ALEN];
 	u8 bssid[ETH_ALEN];
 	struct wpabuf *buf;
+	int handle;
 };
 
 
@@ -4162,6 +5314,9 @@ static void wpas_nan_usd_start_tx_cb(struct wpa_radio_work *work, int deinit)
 		return;
 	}
 
+	wpa_printf(MSG_DEBUG,
+		   "NAN: Starting nan-usd-tx radio work for handle=%d",
+		   twork->handle);
 	wpa_s->nan_usd_tx_work = work;
 
 	if (wpas_nan_de_tx_send(wpa_s, twork->freq, twork->wait_time,
@@ -4173,7 +5328,7 @@ static void wpas_nan_usd_start_tx_cb(struct wpa_radio_work *work, int deinit)
 
 static int wpas_nan_de_tx(void *ctx, unsigned int freq, unsigned int wait_time,
 			  const u8 *dst, const u8 *src, const u8 *bssid,
-			  const struct wpabuf *buf)
+			  const struct wpabuf *buf, int handle)
 {
 	struct wpa_supplicant *wpa_s = ctx;
 	struct wpas_nan_usd_tx_work *twork;
@@ -4182,9 +5337,9 @@ static int wpas_nan_de_tx(void *ctx, unsigned int freq, unsigned int wait_time,
 		int ret;
 
 		wpa_printf(MSG_DEBUG, "NAN: SYNC TX NAN SDF A1=" MACSTR " A2="
-			   MACSTR " A3=" MACSTR " len=%zu",
+			   MACSTR " A3=" MACSTR " len=%zu handle=%d",
 			   MAC2STR(dst), MAC2STR(src), MAC2STR(bssid),
-			   wpabuf_len(buf));
+			   wpabuf_len(buf), handle);
 		ret = wpa_drv_send_action(wpa_s, 0, 0, dst, src, bssid,
 					  wpabuf_head(buf), wpabuf_len(buf),
 					  1);
@@ -4201,11 +5356,14 @@ static int wpas_nan_de_tx(void *ctx, unsigned int freq, unsigned int wait_time,
 					   bssid, buf);
 	}
 
+	wpa_printf(MSG_DEBUG, "NAN: Add nan-usd-tx radio work for handle=%d",
+		   handle);
 	twork = os_zalloc(sizeof(*twork));
 	if (!twork)
 		return -1;
 	twork->freq = freq;
 	twork->wait_time = wait_time;
+	twork->handle = handle;
 	os_memcpy(twork->dst, dst, ETH_ALEN);
 	os_memcpy(twork->src, src, ETH_ALEN);
 	os_memcpy(twork->bssid, bssid, ETH_ALEN);
@@ -4251,9 +5409,11 @@ static void wpas_nan_usd_remain_on_channel_timeout(void *eloop_ctx,
 						   void *timeout_ctx)
 {
 	struct wpa_supplicant *wpa_s = eloop_ctx;
-	struct wpas_nan_usd_listen_work *lwork = timeout_ctx;
+	/* freq is passed as a pointer value to avoid needing to dereference a
+	 * freed lwork */
+	unsigned int freq = (unsigned int) (uintptr_t) timeout_ctx;
 
-	wpas_nan_usd_cancel_remain_on_channel_cb(wpa_s, lwork->freq);
+	wpas_nan_usd_cancel_remain_on_channel_cb(wpa_s, freq);
 }
 
 
@@ -4285,15 +5445,19 @@ static void wpas_nan_usd_start_listen_cb(struct wpa_radio_work *work,
 				       (wpa_s->drv_flags2 &
 					WPA_DRIVER_FLAGS2_ROC_ADDR_FILTER)) ?
 				      lwork->forced_addr : NULL) < 0) {
+		unsigned int freq = lwork->freq;
+
 		wpa_printf(MSG_DEBUG,
 			   "NAN: Failed to request the driver to remain on channel (%u MHz) for listen",
-			   lwork->freq);
+			   freq);
 		eloop_cancel_timeout(wpas_nan_usd_remain_on_channel_timeout,
 				     wpa_s, ELOOP_ALL_CTX);
-		/* Restart the listen state after a delay */
-		eloop_register_timeout(0, 500,
+		/* Pass freq as a pointer; lwork will already been freed when
+		 * the timeout is executed. */
+		eloop_register_timeout(0, 500000,
 				       wpas_nan_usd_remain_on_channel_timeout,
-				       wpa_s, lwork);
+				       wpa_s,
+				       (void *) (uintptr_t) freq);
 		wpas_nan_usd_listen_work_done(wpa_s);
 		return;
 	}
@@ -4305,6 +5469,15 @@ static int wpas_nan_de_listen(void *ctx, unsigned int freq,
 {
 	struct wpa_supplicant *wpa_s = ctx;
 	struct wpas_nan_usd_listen_work *lwork;
+
+	/* TX and listen phases are mutually exclusive. Release any pending
+	 * TX work so the listen ROC can start immediately.
+	 */
+	if (wpa_s->nan_usd_tx_work) {
+		wpa_printf(MSG_DEBUG,
+			   "NAN: Releasing pending TX work before listen ROC");
+		wpas_nan_usd_tx_work_done(wpa_s);
+	}
 
 	lwork = os_zalloc(sizeof(*lwork));
 	if (!lwork)
@@ -4352,6 +5525,9 @@ static void wpas_nan_de_publish_terminated(void *ctx, int publish_id,
 {
 	struct wpa_supplicant *wpa_s = ctx;
 
+#ifdef CONFIG_NAN
+	wpas_nan_services_changed(wpa_s);
+#endif /* CONFIG_NAN */
 	wpas_notify_nan_publish_terminated(wpa_s, publish_id, reason);
 }
 
@@ -4370,6 +5546,9 @@ static void wpas_nan_de_subscribe_terminated(void *ctx, int subscribe_id,
 {
 	struct wpa_supplicant *wpa_s = ctx;
 
+#ifdef CONFIG_NAN
+	wpas_nan_services_changed(wpa_s);
+#endif /* CONFIG_NAN */
 	wpas_notify_nan_subscribe_terminated(wpa_s, subscribe_id, reason);
 }
 
@@ -4443,6 +5622,20 @@ static bool wpas_nan_is_peer_paired_cb(void *ctx, const u8 *peer_addr)
 #endif /* CONFIG_NAN && CONFIG_PASN */
 
 
+#ifdef CONFIG_NAN
+static struct dl_list * wpas_nan_de_get_nik_list(void *ctx, u8 tag_type)
+{
+	struct wpa_supplicant *wpa_s = ctx;
+	enum nan_nik_type nik_type = (enum nan_nik_type) tag_type;
+
+	if (!wpa_s || !wpa_s->nan)
+		return NULL;
+
+	return nan_get_nik_list(wpa_s->nan, nik_type);
+}
+#endif /* CONFIG_NAN */
+
+
 int wpas_nan_de_init(struct wpa_supplicant *wpa_s)
 {
 	struct nan_callbacks cb;
@@ -4469,6 +5662,10 @@ int wpas_nan_de_init(struct wpa_supplicant *wpa_s)
 #endif /* CONFIG_PR */
 #ifdef CONFIG_NAN
 	cb.add_extra_attrs = wpas_nan_de_add_extra_attrs;
+	cb.irsa_get_nonce_tag_tlv = wpas_irsa_get_nonce_tag_tlv;
+	cb.resolve_pntag = wpas_nan_resolve_pntag;
+	cb.rsia_get_rsids = wpas_rsia_get_rsids;
+	cb.get_nik_list = wpas_nan_de_get_nik_list;
 #ifdef CONFIG_PASN
 	cb.is_peer_paired = wpas_nan_is_peer_paired_cb;
 #endif /* CONFIG_PASN */
@@ -4488,6 +5685,12 @@ void wpas_nan_de_deinit(struct wpa_supplicant *wpa_s)
 			     wpa_s, ELOOP_ALL_CTX);
 	nan_de_deinit(wpa_s->nan_de);
 	wpa_s->nan_de = NULL;
+#ifdef CONFIG_NAN
+	/*
+	 * The service termination callbacks can request a configuration update
+	 */
+	eloop_cancel_timeout(wpas_nan_update_conf_timeout, wpa_s, NULL);
+#endif /* CONFIG_NAN */
 }
 
 
@@ -4496,22 +5699,55 @@ void wpas_nan_de_rx_sdf(struct wpa_supplicant *wpa_s, const u8 *src,
 			const u8 *buf, size_t len, int rssi)
 {
 	bool store_peer;
+	unsigned int skip;
 
 	if (!wpa_s->nan_de)
 		return;
 
 	store_peer = nan_de_rx_sdf(wpa_s->nan_de, src, a3, freq, buf,
-				   len, rssi);
-
-	if (!store_peer)
-		return;
+				   len, rssi, NULL);
 
 #ifdef CONFIG_NAN
-	if (!wpas_nan_ready(wpa_s))
-		return;
-
-	nan_add_peer(wpa_s->nan, src, buf, len);
+	if (wpas_nan_ready(wpa_s) && store_peer)
+		nan_add_peer(wpa_s->nan, src, a3, freq, buf, len);
+#else /* CONFIG_NAN */
+	if (store_peer) {
+		/* Avoid compiler warning (unused-but-set-variable) */
+	}
 #endif /* CONFIG_NAN */
+
+	for (skip = 0; ; skip++) {
+		const u8 *proxy_meta =
+			nan_de_get_attr(buf, len, NAN_ATTR_PROXY_META, skip);
+		const u8 *proxied_addr;
+		size_t proxy_meta_len;
+
+		if (!proxy_meta)
+			break;
+
+		proxy_meta++;
+		proxy_meta_len = WPA_GET_LE16(proxy_meta);
+		proxy_meta += 2;
+
+		/* Needs at least space for address plus SDA */
+		if (proxy_meta_len < ETH_ALEN + 12)
+			continue;
+
+		proxied_addr = proxy_meta;
+		proxy_meta += ETH_ALEN;
+		proxy_meta_len -= ETH_ALEN;
+
+		store_peer = nan_de_rx_sdf(wpa_s->nan_de, src, a3,
+					   freq, proxy_meta, proxy_meta_len,
+					   rssi, proxied_addr);
+
+#ifdef CONFIG_NAN
+		/* Only one SDA inside each Proxy Meta Attribute */
+		if (wpas_nan_ready(wpa_s) && store_peer)
+			nan_add_peer(wpa_s->nan, proxied_addr,
+				     a3, freq, proxy_meta, proxy_meta_len);
+#endif /* CONFIG_NAN */
+	}
 }
 
 
@@ -4574,7 +5810,9 @@ int wpas_nan_publish(struct wpa_supplicant *wpa_s, const char *service_name,
 	}
 #endif /* CONFIG_NAN */
 
-	if (p2p) {
+	if (params->orig_id) {
+		/* Do not add extra elems automatically here */
+	} else if (p2p) {
 		elems = wpas_p2p_usd_elems(wpa_s, service_name);
 		addr = wpa_s->global->p2p_dev_addr;
 	} else if (params->proximity_ranging) {
@@ -4604,6 +5842,10 @@ int wpas_nan_publish(struct wpa_supplicant *wpa_s, const char *service_name,
 		nan_de_cancel_publish(wpa_s->nan_de, publish_id);
 		publish_id = -1;
 	}
+#ifdef CONFIG_NAN
+	if (publish_id >= 1 && params->sync)
+		wpas_nan_services_changed(wpa_s);
+#endif /* CONFIG_NAN */
 #ifdef CONFIG_AP
 	if (publish_id >= 1 && wpa_s->ap_iface && wpa_s->ap_iface->bss[0]) {
 		wpa_printf(MSG_DEBUG, "NAN: Linking nan_de for AP interface");
@@ -4618,11 +5860,24 @@ int wpas_nan_publish(struct wpa_supplicant *wpa_s, const char *service_name,
 
 void wpas_nan_cancel_publish(struct wpa_supplicant *wpa_s, int publish_id)
 {
+	struct wpa_radio_work *work;
+
 	if (!wpa_s->nan_de)
 		return;
 	nan_de_cancel_publish(wpa_s->nan_de, publish_id);
 	if (wpa_s->drv_flags2 & WPA_DRIVER_FLAGS2_NAN_USD_OFFLOAD)
 		wpas_drv_nan_cancel_publish(wpa_s, publish_id);
+
+	work = radio_work_pending(wpa_s, "nan-usd-tx");
+	if (work) {
+		struct wpas_nan_usd_tx_work *twork = work->ctx;
+
+		wpa_printf(MSG_DEBUG,
+			   "NAN: Pending nan-usd-tx radio work for handle=%d when canceling publish_id=%d",
+			   twork->handle, publish_id);
+		if (twork->handle == publish_id)
+			radio_remove_work(wpa_s, work);
+	}
 }
 
 
@@ -4768,6 +6023,10 @@ int wpas_nan_subscribe(struct wpa_supplicant *wpa_s,
 		nan_de_cancel_subscribe(wpa_s->nan_de, subscribe_id);
 		subscribe_id = -1;
 	}
+#ifdef CONFIG_NAN
+	if (subscribe_id >= 1 && params->sync)
+		wpas_nan_services_changed(wpa_s);
+#endif /* CONFIG_NAN */
 #ifdef CONFIG_AP
 	if (subscribe_id >= 1 && wpa_s->ap_iface && wpa_s->ap_iface->bss[0]) {
 		wpa_printf(MSG_DEBUG, "NAN: Linking nan_de for AP interface");
@@ -4783,11 +6042,24 @@ int wpas_nan_subscribe(struct wpa_supplicant *wpa_s,
 void wpas_nan_cancel_subscribe(struct wpa_supplicant *wpa_s,
 			       int subscribe_id)
 {
+	struct wpa_radio_work *work;
+
 	if (!wpa_s->nan_de)
 		return;
 	nan_de_cancel_subscribe(wpa_s->nan_de, subscribe_id);
 	if (wpa_s->drv_flags2 & WPA_DRIVER_FLAGS2_NAN_USD_OFFLOAD)
 		wpas_drv_nan_cancel_subscribe(wpa_s, subscribe_id);
+
+	work = radio_work_pending(wpa_s, "nan-usd-tx");
+	if (work) {
+		struct wpas_nan_usd_tx_work *twork = work->ctx;
+
+		wpa_printf(MSG_DEBUG,
+			   "NAN: Pending nan-usd-tx radio work for handle=%d when canceling subscribe_id=%d",
+			   twork->handle, subscribe_id);
+		if (twork->handle == subscribe_id)
+			radio_remove_work(wpa_s, work);
+	}
 }
 
 
@@ -4809,15 +6081,27 @@ int wpas_nan_transmit(struct wpa_supplicant *wpa_s, int handle,
 {
 	if (!wpa_s->nan_de)
 		return -1;
+
+	nan_setup_transient_peer(wpa_s->nan, peer_addr);
+
 	return nan_de_transmit(wpa_s->nan_de, handle, ssi, elems, peer_addr,
-			       req_instance_id, NULL, cookie);
+			       req_instance_id, NULL, cookie, 0);
 }
 
 
 void wpas_nan_usd_remain_on_channel_cb(struct wpa_supplicant *wpa_s,
 				       unsigned int freq, unsigned int duration)
 {
+	bool nan = wpa_s->nan_usd_listen_work != NULL;
+
 	wpas_nan_usd_listen_work_done(wpa_s);
+
+	/* Clean up pending offchannel TX state only when present; calling
+	 * it unconditionally cancels the current ROC when no TX is in flight.
+	 */
+	if (nan &&
+	    (wpa_s->pending_action_tx || wpa_s->action_tx_wait_time_used))
+		offchannel_send_action_done(wpa_s);
 
 	if (wpa_s->nan_de)
 		nan_de_listen_started(wpa_s->nan_de, freq, duration);
@@ -4969,6 +6253,25 @@ int wpas_nan_tx_status(struct wpa_supplicant *wpa_s,
 
 
 #ifdef CONFIG_NAN
+
+void wpas_nan_rx_beacon(struct wpa_supplicant *wpa_s,
+			const struct ieee80211_mgmt *mgmt, size_t len)
+{
+	size_t hdr_len = IEEE80211_HDRLEN + sizeof(mgmt->u.beacon);
+
+	/*
+	 * Process services advertised in beacons during Instant
+	 * Communication.
+	 */
+	if (!wpas_nan_ready(wpa_s) ||
+	    !wpa_s->nan_cluster_config.instant_comm || len < hdr_len)
+		return;
+
+	nan_de_rx_beacon(wpa_s->nan_de, mgmt->sa, mgmt->bssid,
+			 mgmt->u.beacon.variable, len - hdr_len);
+}
+
+
 void wpas_nan_rx_naf(struct wpa_supplicant *wpa_s,
 		     const struct ieee80211_mgmt *mgmt, size_t len)
 {
@@ -5000,4 +6303,5 @@ void wpas_nan_data_interface_removed(struct wpa_supplicant *wpa_s)
 	if (nan_dev_wpas)
 		nan_terminate_ndi_ndps(nan_dev_wpas->nan, wpa_s->own_addr);
 }
+
 #endif /* CONFIG_NAN */

@@ -28,7 +28,7 @@ struct eap_ttls_data {
 	struct eap_ssl_data ssl;
 	enum {
 		START, PHASE1, PHASE2_START, PHASE2_METHOD,
-		PHASE2_MSCHAPV2_RESP, SUCCESS, FAILURE
+		PHASE2_MSCHAPV2_RESP, PROTECTED_SUCCESS, SUCCESS, FAILURE
 	} state;
 
 	int ttls_version;
@@ -55,6 +55,8 @@ static const char * eap_ttls_state_txt(int state)
 		return "PHASE2_METHOD";
 	case PHASE2_MSCHAPV2_RESP:
 		return "PHASE2_MSCHAPV2_RESP";
+	case PROTECTED_SUCCESS:
+		return "PROTECTED_SUCCESS";
 	case SUCCESS:
 		return "SUCCESS";
 	case FAILURE:
@@ -189,6 +191,14 @@ static int eap_ttls_avp_parse(struct wpabuf *buf, struct eap_ttls_avp *parse)
 		u32 avp_code, avp_length, vendor_id = 0;
 		u8 avp_flags, *dpos;
 		size_t pad, dlen;
+
+		if (left < (int) sizeof(*avp)) {
+			wpa_printf(MSG_WARNING,
+				   "EAP-TTLS: Truncated AVP (left=%d < %zu)",
+				   left, sizeof(*avp));
+			goto fail;
+		}
+
 		avp = (struct ttls_avp *) pos;
 		avp_code = be_to_host32(avp->avp_code);
 		avp_length = be_to_host32(avp->avp_length);
@@ -498,6 +508,8 @@ static struct wpabuf * eap_ttls_buildReq(struct eap_sm *sm, void *priv, u8 id)
 		wpabuf_free(data->ssl.tls_out);
 		data->ssl.tls_out_pos = 0;
 		data->ssl.tls_out = eap_ttls_build_phase2_mschapv2(sm, data);
+		break;
+	case PROTECTED_SUCCESS:
 		break;
 	default:
 		wpa_printf(MSG_DEBUG, "EAP-TTLS: %s - unexpected state %d",
@@ -1193,6 +1205,8 @@ static void eap_ttls_process_msg(struct eap_sm *sm, void *priv,
 		}
 		eap_ttls_start_tnc(sm, data);
 		break;
+	case PROTECTED_SUCCESS:
+		break;
 	default:
 		wpa_printf(MSG_DEBUG, "EAP-TTLS: Unexpected state %d in %s",
 			   data->state, __func__);
@@ -1220,8 +1234,14 @@ static void eap_ttls_process(struct eap_sm *sm, void *priv,
 	    !tls_connection_resumed(sm->cfg->ssl_ctx, data->ssl.conn))
 		return;
 
+	if (data->state == PROTECTED_SUCCESS) {
+		eap_ttls_state(data, SUCCESS);
+		return;
+	}
+
+
 	buf = tls_connection_get_success_data(data->ssl.conn);
-	if (!buf || wpabuf_len(buf) < 1) {
+	if (!buf || wpabuf_len(buf) < 2) {
 		wpa_printf(MSG_DEBUG,
 			   "EAP-TTLS: No success data in resumed session - reject attempt");
 		eap_ttls_state(data, FAILURE);
@@ -1239,6 +1259,11 @@ static void eap_ttls_process(struct eap_sm *sm, void *priv,
 
 	pos++;
 	id_len = *pos++;
+	if (wpabuf_len(buf) < 2U + id_len) {
+		/* Invalid cached data */
+		eap_ttls_state(data, FAILURE);
+		return;
+	}
 	wpa_hexdump_ascii(MSG_DEBUG, "EAP-TTLS: Identity from cached session",
 			  pos, id_len);
 	os_free(sm->identity);
@@ -1259,9 +1284,15 @@ static void eap_ttls_process(struct eap_sm *sm, void *priv,
 		return;
 	}
 
-	wpa_printf(MSG_DEBUG,
-		   "EAP-TTLS: Resuming previous session - skip Phase2");
-	eap_ttls_state(data, SUCCESS);
+	if (data->ssl.tls_v13) {
+		wpa_printf(MSG_DEBUG,
+			   "EAP-TTLS: Resuming previous session - send protected success and skip Phase2");
+		eap_ttls_state(data, PROTECTED_SUCCESS);
+	} else {
+		wpa_printf(MSG_DEBUG,
+			   "EAP-TTLS: Resuming previous session - skip Phase2");
+		eap_ttls_state(data, SUCCESS);
+	}
 	tls_connection_set_success_data_resumed(data->ssl.conn);
 }
 

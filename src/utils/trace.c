@@ -215,7 +215,7 @@ static void wpa_trace_bfd_addr(void *pc)
 		name = aname ? aname : data.function;
 		filename = data.filename;
 		if (filename) {
-			char *end = os_strrchr(filename, '/');
+			const char *end = os_strrchr(filename, '/');
 			int i = 0;
 			while (*filename && *filename == prg_fname[i] &&
 			       filename <= end) {
@@ -424,8 +424,15 @@ void wpa_trace_check_ref(const void *addr)
 void wpa_trace_deinit(void)
 {
 #ifdef WPA_TRACE_BFD
+	free(prg_fname);
+	prg_fname = NULL;
+
 	free(syms);
 	syms = NULL;
+	if (cached_abfd) {
+		bfd_close(cached_abfd);
+		cached_abfd = NULL;
+	}
 #endif /* WPA_TRACE_BFD */
 }
 

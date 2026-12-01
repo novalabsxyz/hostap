@@ -529,6 +529,7 @@ static void wpas_dpp_tx_status(struct wpa_supplicant *wpa_s,
 		auth->connect_on_tx_status = 0;
 		wpa_printf(MSG_DEBUG,
 			   "DPP: Try to connect after completed configuration result");
+		offchannel_send_action_done(wpa_s);
 		wpas_dpp_try_to_connect(wpa_s);
 		if (auth->conn_status_requested) {
 			wpa_printf(MSG_DEBUG,
@@ -1336,7 +1337,13 @@ void wpas_dpp_tx_wait_expire(struct wpa_supplicant *wpa_s)
 	int freq;
 
 #ifdef CONFIG_DPP3
-	if (wpa_s->dpp_pb_announcement && wpa_s->dpp_pb_discovery_done) {
+	if (wpa_s->dpp_pb_announcement && !wpa_s->dpp_pb_discovery_done) {
+		/* The TX wait window expired before the TX status callback
+		 * fired, meaning the frame was not sent successfully. Once
+		 * the Configurator has been discovered (dpp_pb_discovery_done),
+		 * the TX status callback always handles the retry itself, so
+		 * do not schedule an additional wpas_dpp_pb_next() here to
+		 * avoid running it twice. */
 		wpa_printf(MSG_DEBUG,
 			   "DPP: Failed to send push button announcement");
 		if (eloop_register_timeout(0, 0, wpas_dpp_pb_next,
@@ -2091,6 +2098,9 @@ static void wpas_dpp_start_gas_client(struct wpa_supplicant *wpa_s)
 		wpa_printf(MSG_DEBUG,
 			   "DPP: GAS query started with dialog token %u", res);
 		wpa_s->dpp_gas_dialog_token = res;
+		if (auth->csr)
+			gas_query_set_comeback_recover(
+				wpa_s->gas, auth->peer_mac_addr, res);
 	}
 }
 
@@ -4274,6 +4284,7 @@ wpas_dpp_gas_req_handler(void *ctx, void *resp_ctx, const u8 *sa,
 			return NULL;
 		}
 #endif /* CONFIG_TESTING_OPTIONS */
+		wpas_dpp_start_gas_server(wpa_s);
 	}
 
 	wpa_hexdump(MSG_DEBUG,
@@ -5552,6 +5563,7 @@ static void wpas_dpp_pb_tx_status(struct wpa_supplicant *wpa_s,
 		wpa_printf(MSG_DEBUG,
 			   "DPP: Failed to send push button announcement on %d MHz",
 			   freq);
+		offchannel_send_action_done(wpa_s);
 		if (eloop_register_timeout(0, 0, wpas_dpp_pb_next,
 					   wpa_s, NULL) < 0)
 			wpas_dpp_push_button_stop(wpa_s);

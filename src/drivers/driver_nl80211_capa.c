@@ -354,6 +354,9 @@ static unsigned int get_akm_suites_info(struct nlattr *tb)
 		case RSN_AUTH_KEY_MGMT_SAE_EXT_KEY:
 			key_mgmt |= WPA_DRIVER_CAPA_KEY_MGMT_SAE_EXT_KEY;
 			break;
+		case RSN_AUTH_KEY_MGMT_802_1X_SHA384:
+			key_mgmt |= WPA_DRIVER_CAPA_KEY_MGMT_802_1X_SHA384;
+			break;
 		}
 	}
 
@@ -991,6 +994,7 @@ static void wiphy_info_nan_capa_handler(struct wpa_driver_capa *capa,
 		nan_capa_policy[NL80211_NAN_CAPABILITIES_MAX + 1] = {
 		[NL80211_NAN_CAPA_CONFIGURABLE_SYNC] = { .type = NLA_FLAG },
 		[NL80211_NAN_CAPA_USERSPACE_DE] = { .type = NLA_FLAG },
+		[NL80211_NAN_CAPA_INSTANT_COMM] = { .type = NLA_FLAG },
 	};
 	struct nlattr *tb_nan_capa[NL80211_NAN_CAPABILITIES_MAX + 1];
 	static struct nla_policy
@@ -1047,6 +1051,13 @@ static void wiphy_info_nan_capa_handler(struct wpa_driver_capa *capa,
 			   "nl80211: NAN user space DE is supported");
 		capa->nan_capa.drv_flags |=
 			WPA_DRIVER_FLAGS_NAN_SUPPORT_USERSPACE_DE;
+	}
+
+	if (tb_nan_capa[NL80211_NAN_CAPA_INSTANT_COMM]) {
+		wpa_printf(MSG_DEBUG,
+			   "nl80211: NAN instant communication is supported");
+		capa->nan_capa.drv_flags |=
+			WPA_DRIVER_FLAGS_NAN_SUPPORT_INSTANT_COMM;
 	}
 
 	if (tb_nan_capa[NL80211_NAN_CAPA_MAX_CHANNEL_SWITCH_TIME])
@@ -1966,8 +1977,12 @@ int wpa_driver_nl80211_capa(struct wpa_driver_nl80211_data *drv)
 			WPA_DRIVER_CAPA_KEY_MGMT_WPA2_PSK |
 			WPA_DRIVER_CAPA_KEY_MGMT_PSK_SHA256 |
 			WPA_DRIVER_CAPA_KEY_MGMT_SUITE_B |
+			WPA_DRIVER_CAPA_KEY_MGMT_802_1X_SHA256 |
+			WPA_DRIVER_CAPA_KEY_MGMT_802_1X_SHA384 |
 			WPA_DRIVER_CAPA_KEY_MGMT_OWE |
-			WPA_DRIVER_CAPA_KEY_MGMT_DPP;
+			WPA_DRIVER_CAPA_KEY_MGMT_DPP |
+			WPA_DRIVER_CAPA_KEY_MGMT_802_1X_PQC |
+			WPA_DRIVER_CAPA_KEY_MGMT_FT_802_1X_PQC;
 
 		if (drv->capa.enc & (WPA_DRIVER_CAPA_ENC_CCMP_256 |
 				     WPA_DRIVER_CAPA_ENC_GCMP_256))
@@ -1980,8 +1995,12 @@ int wpa_driver_nl80211_capa(struct wpa_driver_nl80211_data *drv)
 				WPA_DRIVER_CAPA_KEY_MGMT_FILS_SHA384 |
 				WPA_DRIVER_CAPA_KEY_MGMT_FT_FILS_SHA256 |
 				WPA_DRIVER_CAPA_KEY_MGMT_FT_FILS_SHA384 |
+				WPA_DRIVER_CAPA_KEY_MGMT_FT |
+				WPA_DRIVER_CAPA_KEY_MGMT_FT_802_1X_SHA384 |
 				WPA_DRIVER_CAPA_KEY_MGMT_SAE_EXT_KEY |
-				WPA_DRIVER_CAPA_KEY_MGMT_SAE;
+				WPA_DRIVER_CAPA_KEY_MGMT_SAE |
+				WPA_DRIVER_CAPA_KEY_MGMT_FT_SAE |
+				WPA_DRIVER_CAPA_KEY_MGMT_FT_SAE_EXT_KEY;
 		else if (drv->capa.flags & WPA_DRIVER_FLAGS_FILS_SK_OFFLOAD)
 			drv->capa.key_mgmt |=
 				WPA_DRIVER_CAPA_KEY_MGMT_FILS_SHA256 |

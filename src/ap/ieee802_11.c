@@ -174,6 +174,348 @@ static size_t hostapd_supp_rates(struct hostapd_data *hapd, u8 *buf)
 }
 
 
+static int get_sta_profile_num(const u8 *sec_prof, size_t len)
+{
+	u8 indication, bitmap_len, num_vendor;
+	const u8 *bitmap;
+	unsigned int i;
+	int num = -1;
+
+	if (!sec_prof || len < 2)
+		return -1;
+
+	/* Parse Security Profile Indication field (1 octet):
+	 * Bits 0-3: bitmap_len (number of octets in the bitmap)
+	 * Bits 4-7: vendor profile count
+	 */
+	indication = sec_prof[1];
+	bitmap_len = indication & 0x0f;
+	num_vendor = (indication & 0xf0) >> 4;
+
+	if (num_vendor > 0) {
+		wpa_printf(MSG_DEBUG,
+			   "STA Security Profile element indicated a not supported vendor profile");
+		return -1;
+	}
+
+	if (len < (size_t) (2 + bitmap_len)) {
+		wpa_printf(MSG_DEBUG,
+			   "Truncated Security Profile element bitmap");
+		return -1;
+	}
+
+	if (bitmap_len == 0) {
+		wpa_printf(MSG_DEBUG, "Empty Security Profile element bitmap");
+		return -1;
+	}
+
+	bitmap = &sec_prof[2];
+
+	/* The Security Profile element from a STA is allowed to have only a
+	 * single profile being indicated. Check that and determine the
+	 * indicated security profile number. Vendor specific security profiles
+	 * are not yet supported. */
+	for (i = 0; i < bitmap_len * 8; i++) {
+		if (bitmap[i / 8] & BIT(i % 8)) {
+			if (num >= 0) {
+				wpa_printf(MSG_DEBUG,
+					   "STA Security Profile element indicated more than a single profile");
+				return -1;
+			}
+
+			num = i;
+		}
+	}
+
+	if (num >= 0)
+		wpa_printf(MSG_DEBUG, "STA security profile number: %u", num);
+	else
+		wpa_printf(MSG_DEBUG,
+			   "No security profile set in STA Security Profile element bitmap");
+	return num;
+}
+
+
+static bool hostapd_sec_prof_enabled(const struct hostapd_bss_config *conf,
+				     int num)
+{
+	unsigned int i;
+
+	for (i = 0; conf->security_profiles[i] >= 0; i++) {
+		if (conf->security_profiles[i] == num)
+			return true;
+	}
+
+	return false;
+}
+
+
+/**
+ * find_and_validate_profile - Find and validate a matching security profile
+ * @hapd: AP data
+ * @sta: Station
+ * @assoc: Whether this is for (Re)Association Request frame
+ * @sta_profile_num: Security profile number from STA's Security Profile element
+ * @rsne_data: Parsed RSNE data from STA
+ * @rsnxe: STA's RSNXE data
+ * @rsnxe_len: STA's RSNXE data len
+ * @profile_matched: On success, returns the matched profile entry
+ * Returns: true if a matching security profile is found and validated, false
+ * otherwise
+ */
+static bool find_and_validate_profile(
+	struct hostapd_data *hapd, struct sta_info *sta, bool assoc,
+	int sta_profile_num,
+	const struct wpa_ie_data *rsne_data,
+	const u8 *rsnxe, size_t rsnxe_len,
+	const struct security_profile_entry **profile_matched)
+{
+	const struct security_profile_entry *entry;
+
+	/* Vaidate that security profile is enabled */
+	if (!hostapd_sec_prof_enabled(hapd->conf, sta_profile_num)) {
+		wpa_printf(MSG_INFO,
+			   "Station " MACSTR
+			   " security profile number %d not enabled in AP's configuration",
+			   MAC2STR(sta->addr), sta_profile_num);
+		return false;
+	}
+
+	/* Validate that the profile number is known */
+	entry = sec_prof_get(sta_profile_num);
+	if (!entry) {
+		wpa_printf(MSG_INFO, "Unsupported security profile %d",
+			   sta_profile_num);
+		return false;
+	}
+
+	/* Validate RSNE fields */
+	if (!(entry->key_mgmt & rsne_data->key_mgmt)) {
+		wpa_printf(MSG_DEBUG,
+			   "Security profile number %d key_mgmt mismatch: required=0x%x got=0x%x",
+			   sta_profile_num, entry->key_mgmt,
+			   rsne_data->key_mgmt);
+		return false;
+	}
+
+#ifdef CONFIG_PASN
+	if ((entry->key_mgmt == (WPA_KEY_MGMT_EPPKE |
+				 WPA_KEY_MGMT_SAE_EXT_KEY) ||
+	     entry->key_mgmt == (WPA_KEY_MGMT_EPPKE |
+				 WPA_KEY_MGMT_FT_SAE_EXT_KEY)) &&
+	    assoc && sta->pasn && !wpa_key_mgmt_sae(sta->pasn->akmp)) {
+		wpa_printf(MSG_DEBUG,
+			   "Station " MACSTR
+			   " security profile number %d requires authentication with EPPKE, but STA used unauthenticated EPPKE",
+			   MAC2STR(sta->addr), sta_profile_num);
+		return false;
+	}
+#endif /* CONFIG_PASN */
+
+	if (!(entry->pairwise_cipher & rsne_data->pairwise_cipher)) {
+		wpa_printf(MSG_DEBUG,
+			   "Security profile number %d pairwise cipher mismatch: required=0x%x got=0x%x",
+			   sta_profile_num, entry->pairwise_cipher,
+			   rsne_data->pairwise_cipher);
+		return false;
+	}
+
+	if (!(rsne_data->capabilities & WPA_CAPABILITY_MFPC)) {
+		wpa_printf(MSG_DEBUG,
+			   "RSN: Security profile use without MFP is not allowed");
+		return false;
+	}
+
+	/* Validate RSNXE fields */
+	if (entry->ieee8021x_auth_frame &&
+	    !ieee802_11_rsnx_capab_len(rsnxe, rsnxe_len,
+				       WLAN_RSNX_CAPAB_802_1X_IN_AUTH_FRAMES)) {
+		wpa_printf(MSG_DEBUG,
+			   "Security profile number %d 8021x_auth_frame capab missing",
+			   sta_profile_num);
+		return false;
+	}
+
+	if (entry->assoc_frame_encrypt &&
+	    !ieee802_11_rsnx_capab_len(rsnxe, rsnxe_len,
+				       WLAN_RSNX_CAPAB_ASSOC_FRAME_ENCRYPTION))
+	{
+		wpa_printf(MSG_DEBUG,
+			   "Security profile number %d assoc_frame_encrypt capab missing",
+			   sta_profile_num);
+		return false;
+	}
+
+	if (entry->assoc_frame_encrypt && !ap_sta_is_epp(sta)) {
+		wpa_printf(MSG_DEBUG,
+			   "STA used security profile number %d that requires EPP, but did not use EPP",
+			   sta_profile_num);
+		return false;
+	}
+
+	if (assoc && entry->assoc_frame_encrypt &&
+	    entry->key_mgmt == (WPA_KEY_MGMT_EPPKE |
+				WPA_KEY_MGMT_SAE_EXT_KEY) &&
+	    sta->auth_alg != WLAN_AUTH_EPPKE &&
+	    rsne_data->key_mgmt != WPA_KEY_MGMT_EPPKE) {
+		wpa_printf(MSG_DEBUG,
+			   "Security profile number %d requires EPPKE[SAE], but STA used SAE-EXT-KEY without EPPKE",
+			   sta_profile_num);
+		return false;
+	}
+
+	if (entry->pmksa_caching_privacy &&
+	    !ieee802_11_rsnx_capab_len(rsnxe, rsnxe_len,
+				       WLAN_RSNX_CAPAB_PMKSA_CACHING_PRIVACY)) {
+		wpa_printf(MSG_DEBUG,
+			   "Security profile number %d pmksa_caching_privacy capab missing",
+			   sta_profile_num);
+		return false;
+	}
+
+	wpa_printf(MSG_DEBUG,
+		   "Station " MACSTR
+		   " indicated security profile number %d matches (key_mgmt=0x%x cipher=0x%x)",
+		   MAC2STR(sta->addr), sta_profile_num,
+		   entry->key_mgmt, entry->pairwise_cipher);
+	if (profile_matched)
+		*profile_matched = entry;
+	return true;
+}
+
+
+/**
+ * validate_sta_security_profile - Validate STA's Security Profile element
+ * @hapd: AP data
+ * @sta: Station
+ * @assoc: Whether this is for (Re)Association Request frame
+ * @wpa_ie: STA's RSNE (including EID and Length)
+ * @wpa_ie_len: Length of wpa_ie
+ * @rsnxe: STA's RSNXE (including EID and Length), or NULL
+ * @rsnxe_len: Length of rsnxe (unused; rsnxe already includes EID+Len)
+ * @sec_prof: Body of STA's Security Profile element (after EID_Ext byte)
+ * @sec_prof_len: Length of sec_prof
+ * @profile_matched: On success, returns the matched profile entry
+ * Returns: Whether validation passes
+ *
+ * Validates that the STA's indicated security profile matches one of the
+ * AP's advertised profiles and that the RSNE/RSNXE fields are consistent.
+ */
+static bool validate_sta_security_profile(
+	struct hostapd_data *hapd, struct sta_info *sta, bool assoc,
+	const u8 *rsne, size_t rsne_len,
+	const u8 *rsnxe, size_t rsnxe_len,
+	const u8 *sec_prof, size_t sec_prof_len,
+	const struct security_profile_entry **profile_matched)
+{
+	struct wpa_ie_data data;
+	int sta_profile_num;
+
+	if (!hapd->conf->security_profiles)
+		return true; /* No profiles configured, allow */
+
+	wpa_printf(MSG_DEBUG, "Validating security profile for STA " MACSTR,
+		   MAC2STR(sta->addr));
+
+	/* Parse station's RSNE */
+	if (!rsne || rsne_len < 2) {
+		wpa_printf(MSG_INFO, "Station " MACSTR
+			   " using security profiles without RSNE",
+			   MAC2STR(sta->addr));
+		return false;
+	}
+
+	if (wpa_parse_wpa_ie_rsn(rsne - 2, rsne_len + 2, &data) < 0) {
+		wpa_printf(MSG_INFO, "Station " MACSTR " used an invalid RSNE",
+			   MAC2STR(sta->addr));
+		return false;
+	}
+
+	/* Extract STA's profile number from Security Profile element */
+	sta_profile_num = get_sta_profile_num(sec_prof, sec_prof_len);
+	if (sta_profile_num < 0) {
+		wpa_printf(MSG_INFO,
+			   "Station " MACSTR
+			   " did not indicate a valid security profile number",
+			   MAC2STR(sta->addr));
+		return false;
+	}
+
+	wpa_printf(MSG_DEBUG, "STA " MACSTR " profile number: %d",
+		   MAC2STR(sta->addr), sta_profile_num);
+
+	/* Use the helper function to find and validate the profile */
+	return find_and_validate_profile(hapd, sta, assoc, sta_profile_num,
+					 &data, rsnxe, rsnxe_len,
+					 profile_matched);
+}
+
+
+/**
+ * validate_security_profile - Security Profile validation
+ * @hapd: hostapd BSS data structure
+ * @sta: Station
+ * @assoc: Whether this is for (Re)Association Request frame
+ * @elems: Pre-parsed elements (caller is responsible for parsing)
+ * @auth_context: Authentication context string (e.g., "SAE", "PASN", "802.1X")
+ * @profile_matched: On success, returns the matched profile entry
+ * Returns: WLAN_STATUS_SUCCESS on success or validation not needed,
+ *	    WLAN_STATUS_REJECTED_INVALID_SECURITY_PROFILE on validation failure
+ *
+ * This helper function consolidates the common Security Profile validation
+ * logic used across different authentication methods (SAE, PASN, IEEE 802.1X).
+ */
+static u16 validate_security_profile(
+	struct hostapd_data *hapd,
+	struct sta_info *sta,
+	bool assoc,
+	struct ieee802_11_elems *elems,
+	const char *auth_context,
+	const struct security_profile_entry **profile_matched)
+{
+	/* Skip validation if no Security Profiles are configured */
+	if (!hapd->conf->security_profiles)
+		return WLAN_STATUS_SUCCESS;
+
+	if (!elems->security_profile) {
+		/* No Security Profile element present - validation not needed
+		 */
+		return WLAN_STATUS_SUCCESS;
+	}
+
+	wpa_printf(MSG_DEBUG,
+		   "Validating Security Profile element from " MACSTR
+		   " in %s auth (body_len=%u)",
+		   MAC2STR(sta->addr), auth_context,
+		   elems->security_profile_len);
+
+	/* Perform validation */
+	if (!validate_sta_security_profile(
+		    hapd, sta, assoc,
+		    elems->rsn_ie, elems->rsn_ie_len,
+		    elems->rsnxe, elems->rsnxe_len,
+		    elems->security_profile, elems->security_profile_len,
+		    profile_matched)) {
+		wpa_printf(MSG_INFO,
+			   "Rejecting %s auth from " MACSTR
+			   " - Security Profile element mismatch",
+			   auth_context, MAC2STR(sta->addr));
+		return WLAN_STATUS_REJECTED_INVALID_SECURITY_PROFILE;
+	}
+
+	wpa_printf(MSG_DEBUG,
+		   "Security Profile element validated for " MACSTR
+		   " in %s auth",
+		   MAC2STR(sta->addr), auth_context);
+
+#ifdef CONFIG_PASN
+	sta->sec_prof_used = true;
+#endif /* CONFIG_PASN */
+
+	return WLAN_STATUS_SUCCESS;
+}
+
+
 u8 * hostapd_eid_supp_rates(struct hostapd_data *hapd, u8 *eid)
 {
 	u8 *pos = eid;
@@ -358,6 +700,217 @@ static u16 auth_shared_key(struct hostapd_data *hapd, struct sta_info *sta,
 #endif /* CONFIG_WEP */
 
 
+#ifdef CONFIG_IEEE8021X_AUTH
+
+#ifdef CONFIG_PQC
+static int init_auth_transcript(struct sta_info *sta)
+{
+	enum crypto_hash_alg alg;
+
+	if (sta->eap_auth_data.transcript)
+		return 0;
+
+	if (!sta->eap_auth_data.pqc_profile) {
+		wpa_printf(MSG_DEBUG,
+			   "No PQC profile - do not calculate transcript");
+		return 0;
+	}
+
+	switch (sta->eap_auth_data.pqc_profile->hash) {
+	case RSN_HASH_SHA256:
+		alg = CRYPTO_HASH_ALG_SHA256;
+		break;
+	case RSN_HASH_SHA384:
+		alg = CRYPTO_HASH_ALG_SHA384;
+		break;
+	case RSN_HASH_SHA512:
+		alg = CRYPTO_HASH_ALG_SHA512;
+		break;
+	default:
+		wpa_printf(MSG_DEBUG, "Unknown transcript hash algorithm");
+		return -1;
+	}
+
+	sta->eap_auth_data.transcript = crypto_hash_init(alg, NULL, 0);
+	if (!sta->eap_auth_data.transcript) {
+		wpa_printf(MSG_DEBUG, "Failed to initialize transcript hash");
+		return -1;
+	}
+
+	return 0;
+}
+#endif /* CONFIG_PQC */
+
+
+static int add_to_auth_transcript(struct sta_info *sta,
+				  const u8 *frame, size_t frame_len,
+				  u16 auth_transaction)
+{
+#ifdef CONFIG_PQC
+	u8 len[4];
+	const u8 *mic_elem = NULL;
+
+	if (auth_transaction == 1) {
+		/* Transcript does not include any failed retries, so clear it
+		 * when adding the first Authentication frame. */
+		crypto_hash_finish(sta->eap_auth_data.transcript, NULL, 0);
+		sta->eap_auth_data.transcript = NULL;
+		sta->eap_auth_data.last_stored_auth_transaction = 0;
+	} else if (auth_transaction <=
+		   sta->eap_auth_data.last_stored_auth_transaction) {
+		wpa_printf(MSG_DEBUG,
+			   "Skip storing Authentication frame (transaction %u <= %u)",
+			   auth_transaction,
+			   sta->eap_auth_data.last_stored_auth_transaction);
+		return 0;
+	}
+
+	if (init_auth_transcript(sta) < 0)
+		return -1;
+	if (!sta->eap_auth_data.transcript)
+		return 0;
+
+	if (frame_len > 8) {
+		size_t skip_len = 8 + WPA_GET_LE16(frame + 6);
+
+		if (frame_len > skip_len)
+			mic_elem = get_ie(frame + skip_len,
+					  frame_len - skip_len,
+					  WLAN_EID_MIC);
+	}
+
+	wpa_printf(MSG_DEBUG, "Add to authentication transcript (trans#=%u)",
+		   auth_transaction);
+
+	WPA_PUT_LE32(len, frame_len);
+	wpa_hexdump(MSG_MSGDUMP, "Transcript - Length", len, sizeof(len));
+	crypto_hash_update(sta->eap_auth_data.transcript, len, sizeof(len));
+
+	if (mic_elem && mic_elem[1] <= 32) {
+		/* Zero out the MIC that is based on PTK, i.e., that can be
+		 * derived only after the PTK derivation has used the
+		 * transcript. */
+		u8 zero[32];
+		const u8 *pos;
+
+		wpa_hexdump(MSG_MSGDUMP,
+			    "Transcript - Authentication MMPDU before MIC",
+			    frame, mic_elem - frame + 2);
+		crypto_hash_update(sta->eap_auth_data.transcript,
+				   frame, mic_elem - frame + 2);
+
+		os_memset(zero, 0, mic_elem[1]);
+		wpa_hexdump(MSG_MSGDUMP, "Transcript - Zero MIC",
+			    zero, mic_elem[1]);
+		crypto_hash_update(sta->eap_auth_data.transcript,
+				   zero, mic_elem[1]);
+
+		pos = mic_elem + 2 + mic_elem[1];
+		wpa_hexdump(MSG_MSGDUMP,
+			    "Transcript - Authentication MMPDU after MIC",
+			    pos, frame + frame_len - pos);
+		crypto_hash_update(sta->eap_auth_data.transcript,
+				   pos, frame + frame_len - pos);
+	} else {
+		wpa_hexdump(MSG_MSGDUMP, "Transcript - Authentication MMPDU",
+			    frame, frame_len);
+		crypto_hash_update(sta->eap_auth_data.transcript,
+				   frame, frame_len);
+	}
+
+	sta->eap_auth_data.last_stored_auth_transaction = auth_transaction;
+#endif /* CONFIG_PQC */
+
+	return 0;
+}
+
+
+/*
+ * add_last_8021x_auth_transcript - Build the last
+ * Authentication frame for IEEE 802.1X authentication and add it to the
+ * transcript
+ *
+ * @hapd: Pointer to hostapd_data
+ * @sta: Pointer to the station information
+ * @dst: Destination address for the Authentication frame reply
+ * @auth_transaction: Authentication transaction sequence number
+ * @status: Status code for the Authentication frame reply
+ * @data: Data to include in the Authentication frame reply
+ * Returns: 0 on success, -1 on failure.
+ *
+ * This function builds the last Authentication frame for IEEE 802.1X
+ * authentication. The last Authentication frame is handled differently
+ * from other Authentication frames, since for PQC AKMs, it needs to be
+ * included in the transcript before the derivation of the PTK, and the MIC
+ * needs to be calculated over the whole frame after this.
+ */
+static int
+add_last_8021x_auth_transcript(struct hostapd_data *hapd,
+			       struct sta_info *sta, const u8 *dst,
+			       u16 auth_transaction, u16 status,
+			       const struct wpabuf *data)
+{
+	struct wpabuf *buf;
+	size_t rlen = 6, mic_len = 0;
+	struct wpabuf *ml_resp = NULL;
+	enum rsn_hash_alg hash_alg = RSN_HASH_NOT_SPECIFIED;
+	int ret;
+
+#ifdef CONFIG_PQC
+	if (wpa_key_mgmt_pqc(sta->eap_auth_data.akm) &&
+	    sta->eap_auth_data.pqc_profile)
+		hash_alg = sta->eap_auth_data.pqc_profile->hash;
+#endif /* CONFIG_PQC */
+
+	if (data)
+		rlen += wpabuf_len(data);
+
+#ifdef CONFIG_IEEE80211BE
+	if (ap_sta_is_mld(hapd, sta)) {
+		ml_resp = hostapd_ml_auth_resp(hapd);
+		if (!ml_resp)
+			return -1;
+		rlen += wpabuf_len(ml_resp);
+	}
+#endif /* CONFIG_IEEE80211BE */
+
+	mic_len = wpa_mic_len(sta->eap_auth_data.akm,
+			      sta->eap_auth_data.pmk_len,
+			      hash_alg, PASN_GROUP_NOT_SPECIFIED);
+	rlen += 2 + mic_len;
+
+	buf = wpabuf_alloc(rlen);
+	if (!buf) {
+		wpabuf_free(ml_resp);
+		return -1;
+	}
+
+	wpabuf_put_le16(buf, WLAN_AUTH_802_1X);
+	wpabuf_put_le16(buf, auth_transaction);
+	wpabuf_put_le16(buf, status);
+
+	if (data)
+		wpabuf_put_buf(buf, data);
+
+	/* Mirror the element layout used by send_auth_reply() */
+	if (ml_resp)
+		wpabuf_put_buf(buf, ml_resp);
+	wpabuf_free(ml_resp);
+
+	/* Add a MIC element with all zeroes MIC */
+	wpabuf_put_u8(buf, WLAN_EID_MIC);
+	wpabuf_put_u8(buf, mic_len);
+	wpabuf_put(buf, mic_len);
+
+	ret = add_to_auth_transcript(sta, wpabuf_head_u8(buf),
+				     wpabuf_len(buf), auth_transaction);
+	wpabuf_free(buf);
+	return ret;
+}
+
+#endif /* CONFIG_IEEE8021X_AUTH */
+
+
 static int send_auth_reply(struct hostapd_data *hapd, struct sta_info *sta,
 			   const u8 *dst,
 			   u16 auth_alg, u16 auth_transaction, u16 resp,
@@ -371,6 +924,7 @@ static int send_auth_reply(struct hostapd_data *hapd, struct sta_info *sta,
 	struct wpabuf *ml_resp = NULL;
 	size_t ml_resp_len = 0;
 #ifdef CONFIG_IEEE8021X_AUTH
+	enum rsn_hash_alg hash_alg = RSN_HASH_NOT_SPECIFIED;
 	size_t mic_len = 0;
 #endif /* CONFIG_IEEE8021X_AUTH */
 
@@ -389,12 +943,18 @@ static int send_auth_reply(struct hostapd_data *hapd, struct sta_info *sta,
 	 * message and for an Authentication frame with transaction sequence
 	 * frame 2, if PMKSA caching was used.
 	 */
-	if (auth_alg == WLAN_AUTH_802_1X &&
-	    (resp == WLAN_STATUS_802_1_X_AUTH_SUCCESS ||
-	     sta->eap_auth_data.add_mic)) {
+#ifdef CONFIG_PQC
+	if (sta && wpa_key_mgmt_pqc(sta->eap_auth_data.akm) &&
+	    sta->eap_auth_data.pqc_profile)
+		hash_alg = sta->eap_auth_data.pqc_profile->hash;
+#endif /* CONFIG_PQC */
+
+	if (auth_alg == WLAN_AUTH_802_1X && sta &&
+	    sta->eap_auth_data.add_mic) {
 		mic_len = wpa_mic_len(sta->eap_auth_data.akm,
 				      sta->eap_auth_data.pmk_len,
-				      RSN_HASH_NOT_SPECIFIED);
+				      hash_alg,
+				      PASN_GROUP_NOT_SPECIFIED);
 		rlen += 2 + mic_len;
 	}
 #endif /* CONFIG_IEEE8021X_AUTH */
@@ -444,6 +1004,7 @@ static int send_auth_reply(struct hostapd_data *hapd, struct sta_info *sta,
 			os_free(sta->sae_postponed_commit);
 			sta->sae_postponed_commit = buf;
 			sta->sae_postponed_commit_len = rlen;
+			sta->sae_postponed_commit_status = resp;
 			return WLAN_STATUS_SUCCESS;
 		}
 
@@ -456,6 +1017,9 @@ static int send_auth_reply(struct hostapd_data *hapd, struct sta_info *sta,
 						  sta->sae_postponed_commit_len,
 						  0, NULL, 0, 0) < 0)
 				wpa_printf(MSG_INFO, "send_auth_reply: send failed");
+			else
+				sta->last_tx_auth_status =
+					sta->sae_postponed_commit_status;
 			os_free(sta->sae_postponed_commit);
 			sta->sae_postponed_commit = NULL;
 			sta->sae_postponed_commit_len = 0;
@@ -465,9 +1029,8 @@ static int send_auth_reply(struct hostapd_data *hapd, struct sta_info *sta,
 #endif /* CONFIG_TESTING_OPTIONS */
 
 #ifdef CONFIG_IEEE8021X_AUTH
-	if (auth_alg == WLAN_AUTH_802_1X &&
-	    (resp == WLAN_STATUS_802_1_X_AUTH_SUCCESS ||
-	     sta->eap_auth_data.add_mic)) {
+	if (auth_alg == WLAN_AUTH_802_1X && sta &&
+	    sta->eap_auth_data.add_mic) {
 		const u8 *frame, *data, *rsne, *rsnxe;
 		u8 data_buf[500], mic[WPA_1X_MAX_MIC_LEN];
 		size_t frame_len, data_len;
@@ -482,6 +1045,7 @@ static int send_auth_reply(struct hostapd_data *hapd, struct sta_info *sta,
 		rsne = hostapd_wpa_ie(hapd, WLAN_EID_RSN);
 		if (!rsne) {
 			wpa_printf(MSG_INFO, "No AP RSNE");
+			os_free(buf);
 			return -1;
 		}
 		os_memcpy(data_buf, rsne, 2 + rsne[1]);
@@ -505,21 +1069,37 @@ static int send_auth_reply(struct hostapd_data *hapd, struct sta_info *sta,
 		frame = (const u8 *) &reply->u.auth.auth_alg;
 		frame_len =  rlen - IEEE80211_HDRLEN;
 		if (wpa_auth_8021x_mic(sta->eap_auth_data.akm,
+				       hash_alg,
 				       sta->eap_auth_data.ptk.kck,
 				       sta->eap_auth_data.ptk.kck_len,
 				       aa, sta->addr, data, data_len,
 				       frame, frame_len, mic)) {
 			wpa_printf(MSG_INFO, "Failed to derive MIC");
+			os_free(buf);
 			return -1;
 		}
 		os_memcpy(ptr + 2, mic, mic_len);
 	}
-#endif /* CONFIF_IEEE8021X_AUTH */
 
-	if (hostapd_drv_send_mlme(hapd, reply, rlen, 0, NULL, 0, 0) < 0)
+	if (auth_alg == WLAN_AUTH_802_1X && sta &&
+	    add_to_auth_transcript(sta, (const u8 *) &reply->u.auth,
+				   rlen - sizeof(struct ieee80211_hdr),
+				   auth_transaction) < 0) {
+		wpa_printf(MSG_INFO,
+			   "IEEE 802.1X: Failed to add TX Authentication frame to transcript");
+		os_free(buf);
+		return WLAN_STATUS_UNSPECIFIED_FAILURE;
+	}
+
+#endif /* CONFIG_IEEE8021X_AUTH */
+
+	if (hostapd_drv_send_mlme(hapd, reply, rlen, 0, NULL, 0, 0) < 0) {
 		wpa_printf(MSG_INFO, "send_auth_reply: send failed");
-	else
+	} else {
+		if (sta)
+			sta->last_tx_auth_status = resp;
 		reply_res = WLAN_STATUS_SUCCESS;
+	}
 
 	os_free(buf);
 
@@ -1610,9 +2190,7 @@ static void sae_pick_next_group(struct hostapd_data *hapd, struct sta_info *sta)
 
 	if (!groups) {
 		groups = default_groups;
-		if (wpa_key_mgmt_sae_ext_key(conf->wpa_key_mgmt |
-					     conf->rsn_override_key_mgmt |
-					     conf->rsn_override_key_mgmt_2))
+		if (hostapd_config_sae_ext_key(conf))
 			default_groups[1] = 20;
 	}
 
@@ -1687,9 +2265,7 @@ static int sae_is_group_enabled(struct hostapd_data *hapd, int group)
 
 	if (!groups) {
 		groups = default_groups;
-		if (wpa_key_mgmt_sae_ext_key(conf->wpa_key_mgmt |
-					     conf->rsn_override_key_mgmt |
-					     conf->rsn_override_key_mgmt_2))
+		if (hostapd_config_sae_ext_key(conf))
 			default_groups[1] = 20;
 	}
 
@@ -1757,9 +2333,7 @@ static void handle_auth_sae(struct hostapd_data *hapd, struct sta_info *sta,
 
 	if (!groups) {
 		groups = default_groups;
-		if (wpa_key_mgmt_sae_ext_key(conf->wpa_key_mgmt |
-					     conf->rsn_override_key_mgmt |
-					     conf->rsn_override_key_mgmt_2))
+		if (hostapd_config_sae_ext_key(conf))
 			default_groups[1] = 20;
 	}
 
@@ -1819,6 +2393,7 @@ static void handle_auth_sae(struct hostapd_data *hapd, struct sta_info *sta,
 		const u8 *token = NULL;
 		size_t token_len = 0;
 		int allow_reuse = 0;
+		int ie_offset = 0;
 
 		hostapd_logger(hapd, sta->addr, HOSTAPD_MODULE_IEEE80211,
 			       HOSTAPD_LEVEL_DEBUG,
@@ -1929,7 +2504,7 @@ static void handle_auth_sae(struct hostapd_data *hapd, struct sta_info *sta,
 					&token_len, groups, status_code ==
 					WLAN_STATUS_SAE_HASH_TO_ELEMENT ||
 					status_code == WLAN_STATUS_SAE_PK,
-					NULL);
+					&ie_offset);
 		if (resp == SAE_SILENTLY_DISCARD) {
 			wpa_printf(MSG_DEBUG,
 				   "SAE: Drop commit message from " MACSTR " due to reflection attack",
@@ -1967,6 +2542,27 @@ static void handle_auth_sae(struct hostapd_data *hapd, struct sta_info *sta,
 		if (check_sae_rejected_groups(hapd, sta->sae)) {
 			resp = WLAN_STATUS_UNSPECIFIED_FAILURE;
 			goto reply;
+		}
+
+		if (hapd->conf->security_profiles) {
+			struct ieee802_11_elems elems;
+			const u8 *ies;
+			size_t ies_len;
+
+			ies = mgmt->u.auth.variable + ie_offset;
+			ies_len = ((const u8 *) mgmt) + len -
+				mgmt->u.auth.variable - ie_offset;
+			if (ieee802_11_parse_elems(ies, ies_len, &elems, 1) ==
+			    ParseFailed) {
+				wpa_printf(MSG_DEBUG,
+					   "Failed to parse elements");
+				resp = WLAN_STATUS_UNSPECIFIED_FAILURE;
+				goto reply;
+			}
+			resp = validate_security_profile(
+				hapd, sta, false, &elems, "SAE", NULL);
+			if (resp != WLAN_STATUS_SUCCESS)
+				goto reply;
 		}
 
 		if (!token && use_anti_clogging(hapd) && !allow_reuse) {
@@ -2265,18 +2861,155 @@ static u16 wpa_res_to_status_code(enum wpa_validate_result res)
 
 #ifdef CONFIG_IEEE8021X_AUTH
 
+#ifdef CONFIG_PQC
+static struct wpabuf *
+build_802_1x_pqc_element(struct hostapd_data *hapd, struct sta_info *sta)
+{
+	struct eap_over_auth_data *auth_data = &sta->eap_auth_data;
+	struct wpabuf *buf, *pub = NULL;
+	size_t len = 2;
+
+	wpa_printf(MSG_DEBUG,
+		   "IEEE 802.1X: Build PQC Parameter element for security profile %u",
+		   auth_data->security_profile);
+
+	if (auth_data->ecdh) {
+		pub = crypto_ecdh_get_pubkey(auth_data->ecdh, 0);
+		if (!pub) {
+			wpa_printf(MSG_DEBUG,
+				   "IEEE 802.1X: Failed to get ECDH public key");
+			return NULL;
+		}
+	}
+
+	/*
+	 * The Public Key Parameter is carried only together with the ML-KEM
+	 * ciphertext.
+	 */
+	if (auth_data->ml_kem_ciphertext) {
+		len += wpabuf_len(auth_data->ml_kem_ciphertext);
+		if (pub)
+			len += wpabuf_len(pub);
+	}
+
+	wpa_printf(MSG_DEBUG,
+		   "IEEE 802.1X: Calculated PQC Parameter element length=%zu",
+		   len);
+
+	buf = wpabuf_alloc(5 + len);
+	if (!buf) {
+		wpa_printf(MSG_DEBUG,
+			   "IEEE 802.1X: Failed to allocate buffer for PQC Parameter element");
+		wpabuf_free(pub);
+		return NULL;
+	}
+
+	wpabuf_put_u8(buf, WLAN_EID_EXT_LENGTH);
+	wpabuf_put_le16(buf, WLAN_EID_EXT_LEN_PQC_PARAMETER);
+	wpabuf_put_le16(buf, len);
+
+	wpabuf_put_u8(buf, auth_data->security_profile);
+	if (!auth_data->ml_kem_ciphertext) {
+		wpabuf_put_u8(buf, PQC_CONTENT_NONE);
+	} else if (auth_data->ecdh) {
+		wpabuf_put_u8(buf, PQC_CONTENT_PK_PARAM_AND_ML_KEM_CT);
+		wpabuf_put_buf(buf, pub);
+		wpabuf_put_buf(buf, auth_data->ml_kem_ciphertext);
+	} else  {
+		wpabuf_put_u8(buf, PQC_CONTENT_ML_KEM_CT);
+		wpabuf_put_buf(buf, auth_data->ml_kem_ciphertext);
+	}
+
+	wpabuf_free(pub);
+
+	return buf;
+}
+#endif /* CONFIG_PQC */
+
+
+static u16 prepare_802_1x_pqc_param(struct hostapd_data *hapd,
+				    struct sta_info *sta, struct wpabuf *data)
+{
+#ifdef CONFIG_PQC
+	struct wpabuf *pqc;
+
+	pqc = build_802_1x_pqc_element(hapd, sta);
+	if (!pqc)
+		return WLAN_STATUS_UNSPECIFIED_FAILURE;
+
+	if (wpabuf_len(pqc) + 3 + WPA_NONCE_LEN > wpabuf_tailroom(data)) {
+		wpa_printf(MSG_INFO,
+			   "IEEE 802.1X: PQC Parameter element does not fit in the Authentication frame");
+
+		wpabuf_free(pqc);
+		return WLAN_STATUS_UNSPECIFIED_FAILURE;
+	}
+
+	wpabuf_put_buf(data, pqc);
+	wpabuf_free(pqc);
+#endif /* CONFIG_PQC */
+	return WLAN_STATUS_SUCCESS;
+}
+
+
+static u16 prepare_802_1x_dh_param(struct hostapd_data *hapd,
+				   struct sta_info *sta, struct wpabuf *data)
+{
+	struct wpabuf *pub = NULL;
+
+	if (!sta->eap_auth_data.ecdh)
+		return WLAN_STATUS_SUCCESS;
+
+	/* Derive own public key */
+	pub = crypto_ecdh_get_pubkey(sta->eap_auth_data.ecdh, 0);
+	if (!pub)
+		return WLAN_STATUS_UNSPECIFIED_FAILURE;
+
+	if (3 + 2 + wpabuf_len(pub) + 3 + WPA_NONCE_LEN >
+	    wpabuf_tailroom(data)) {
+		wpa_printf(MSG_DEBUG,
+			   "IEEE 802.1X: DH Parameter element does not fit in the Authentication frame");
+		wpabuf_free(pub);
+		return WLAN_STATUS_UNSPECIFIED_FAILURE;
+	}
+
+	/* DH Parameter element */
+	wpabuf_put_u8(data, WLAN_EID_EXTENSION);
+	wpabuf_put_u8(data, 1 + 2 + wpabuf_len(pub));
+	wpabuf_put_u8(data, WLAN_EID_EXT_OWE_DH_PARAM);
+	wpabuf_put_le16(data, sta->eap_auth_data.group);
+	wpabuf_put_buf(data, pub);
+	wpabuf_free(pub);
+	return WLAN_STATUS_SUCCESS;
+}
+
+
 static struct wpabuf *
 prepare_802_1x_auth_resp(struct hostapd_data *hapd, struct sta_info *sta,
 			 u16 auth_transaction, u16 status,
 			 struct rsn_pmksa_cache_entry *cached_pmk,
 			 const u8 *eap_req, size_t eap_req_len)
 {
-	struct wpabuf *pub = NULL, *data;
+	struct wpabuf *data;
+	/*
+	 * Room left for the frame body after the Authentication frame fixed
+	 * fields (Authentication Algorithm Number, Authentication Transaction
+	 * Sequence Number, Status Code)
+	 */
+	const size_t buf_len = IEEE80211_MAX_MMPDU_SIZE - IEEE80211_HDRLEN -
+		2 - 2 - 2;
 	bool enc_assoc = ap_sta_support_enc_assoc(hapd,
 						  sta->eap_auth_data.rsnxe,
 						  sta->eap_auth_data.rsnxe_len);
 
-	data = wpabuf_alloc(1000 + eap_req_len);
+	if (2 + eap_req_len > buf_len) {
+		wpa_printf(MSG_INFO,
+			   "IEEE 802.1X: EAP message of %zu octets does not fit in an Authentication frame",
+			   eap_req_len);
+		return NULL;
+	}
+
+	data = wpabuf_alloc(buf_len);
 	if (!data) {
 		wpa_printf(MSG_INFO,
 			   "Authentication frame buffer allocation failed");
@@ -2296,8 +3029,8 @@ prepare_802_1x_auth_resp(struct hostapd_data *hapd, struct sta_info *sta,
 	 * equal to 3 contain Authentication fields only.
 	 */
 	if (auth_transaction == 2) {
-		/* Per IEEE 802.11bi/D4.0, 12.16.8.3 (IEEE 802.1X), a responder
-		 * that sets
+		/* Per IEEE Std 802.11bi-2026, 12.16.8.3 (IEEE 802.1X), a
+		 * responder that sets
 		 * dot11EPPReAssociationFrameEncryptionSupportActivated
 		 * to false or does not receive the RSNXE in the first
 		 * Authentication frame with the (Re)Association Frame
@@ -2310,17 +3043,7 @@ prepare_802_1x_auth_resp(struct hostapd_data *hapd, struct sta_info *sta,
 			u8 a_nonce[WPA_NONCE_LEN];
 			struct hostapd_bss_config *conf = hapd->conf;
 			int res;
-
-			/* Derive own public key */
-			if (sta->eap_auth_data.ecdh) {
-				pub = crypto_ecdh_get_pubkey(
-					sta->eap_auth_data.ecdh, 1);
-				if (!pub) {
-					status =
-						WLAN_STATUS_UNSPECIFIED_FAILURE;
-					goto reply;
-				}
-			}
+			u16 ret;
 
 			/* ANonce generation */
 			if (random_get_bytes(a_nonce, WPA_NONCE_LEN) < 0) {
@@ -2330,13 +3053,7 @@ prepare_802_1x_auth_resp(struct hostapd_data *hapd, struct sta_info *sta,
 			os_memcpy(sta->eap_auth_data.anonce, a_nonce,
 				  WPA_NONCE_LEN);
 
-
-			if (pub && wpabuf_resize(&data, wpabuf_len(pub)) < 0) {
-				status = WLAN_STATUS_UNSPECIFIED_FAILURE;
-				goto reply;
-			}
-
-			/* Per IEEE 802.11bi/D4.0, 12.16.8.3 (IEEE 802.1X),
+			/* Per IEEE Std 802.11bi-2026, 12.16.8.3 (IEEE 802.1X),
 			 * responder shall include an RSNE with the AKM and
 			 * pairwise cipher suite as indicated in the first
 			 * Authentication frame.
@@ -2357,12 +3074,14 @@ prepare_802_1x_auth_resp(struct hostapd_data *hapd, struct sta_info *sta,
 			}
 			wpabuf_put(data, res);
 
-			/* DH Parameter element */
-			wpabuf_put_u8(data, WLAN_EID_EXTENSION);
-			wpabuf_put_u8(data, 1 + 2 + wpabuf_len(pub));
-			wpabuf_put_u8(data, WLAN_EID_EXT_OWE_DH_PARAM);
-			wpabuf_put_le16(data, sta->eap_auth_data.group);
-			wpabuf_put_buf(data, pub);
+			if (wpa_key_mgmt_pqc(sta->eap_auth_data.akm))
+				ret = prepare_802_1x_pqc_param(hapd, sta, data);
+			else
+				ret = prepare_802_1x_dh_param(hapd, sta, data);
+			if (ret != WLAN_STATUS_SUCCESS) {
+				status = ret;
+				goto reply;
+			}
 
 			/* ANonce in Nonce element */
 			wpabuf_put_u8(data, WLAN_EID_EXTENSION);
@@ -2370,7 +3089,7 @@ prepare_802_1x_auth_resp(struct hostapd_data *hapd, struct sta_info *sta,
 			wpabuf_put_u8(data, WLAN_EID_EXT_NONCE);
 			wpabuf_put_data(data, a_nonce, WPA_NONCE_LEN);
 		} else {
-			/* Per IEEE 802.11bi/D4.0, 12.16.5 (IEEE 802.1X
+			/* Per IEEE Std 802.11bi-2026, 12.16.5 (IEEE 802.1X
 			 * authentication utilizing Authentication frames), the
 			 * Responser shall construct the second Authentication
 			 * frame with an AKM Suite Selector element indicating
@@ -2384,11 +3103,216 @@ prepare_802_1x_auth_resp(struct hostapd_data *hapd, struct sta_info *sta,
 					 wpa_akm_to_suite(
 						 sta->eap_auth_data.akm));
 		}
-	} /* if (auth_transaction == 2) */
+#ifdef CONFIG_PQC
+	} else if (wpa_key_mgmt_pqc(sta->eap_auth_data.akm) &&
+		   sta->eap_auth_data.auth_success) {
+		struct wpabuf *pqc;
+
+		pqc = build_802_1x_pqc_element(hapd, sta);
+		if (!pqc) {
+			status = WLAN_STATUS_UNSPECIFIED_FAILURE;
+			goto reply;
+		}
+
+		if (wpabuf_len(pqc) > wpabuf_tailroom(data)) {
+			wpa_printf(MSG_INFO,
+				   "IEEE 802.1X: PQC Parameter element does not fit in the Authentication frame");
+			wpabuf_free(pqc);
+			status = WLAN_STATUS_UNSPECIFIED_FAILURE;
+			goto reply;
+		}
+
+		wpabuf_put_buf(data, pqc);
+		wpabuf_free(pqc);
+#endif /* CONFIG_PQC */
+	}
+
+	if (enc_assoc &&
+	    (status == WLAN_STATUS_802_1_X_AUTH_SUCCESS || cached_pmk))
+		wpa_add_supported_groups(data, hapd->conf->pasn_groups);
+
 reply:
-	wpabuf_free(pub);
 	return data;
 }
+
+
+#ifdef CONFIG_PQC
+static u16 wpa_auth_process_pqc_params(struct hostapd_data *hapd,
+				       struct sta_info *sta,
+				       struct ieee802_11_elems *elems,
+				       bool needs_contents)
+{
+	struct eap_over_auth_data *auth_data = &sta->eap_auth_data;
+	u16 ret = WLAN_STATUS_UNSPECIFIED_FAILURE;
+	const u8 *pos, *end;
+	u8 sec_prof, content;
+
+	if (elems->pqc_parameter_len < 2) {
+		wpa_printf(MSG_DEBUG,
+			   "IEEE 802.1X: Too short PQC Parameter element");
+		return WLAN_STATUS_UNSPECIFIED_FAILURE;
+	}
+
+	pos = elems->pqc_parameter;
+	end = pos + elems->pqc_parameter_len;
+
+	sec_prof = *pos++;
+
+	/* TODO: IEEE P802.11bt/D1.0 uses value 118 here, but there is an open
+	 * comment requesting this to be changed to 221. */
+	if (sec_prof == 118 || sec_prof == 221) {
+		/* This indicates that a 4-octet Vendor Specific Security
+		 * Profile field is present before the Content Presence field,
+		 * but do not handle this for now since no vendor specific
+		 * PQC is yet supported. */
+		wpa_printf(MSG_DEBUG,
+			   "IEEE 802.1X: Vendor specific PQC parameters not supported");
+		ret = WLAN_STATUS_REJECTED_INVALID_SECURITY_PROFILE;
+		goto err;
+	}
+
+	if (!hostapd_sec_prof_enabled(hapd->conf, sec_prof)) {
+		wpa_printf(MSG_DEBUG,
+			   "IEEE 802.1X: Indicated security profile %u not enabled by AP",
+			   sec_prof);
+		ret = WLAN_STATUS_REJECTED_INVALID_SECURITY_PROFILE;
+		goto err;
+	}
+
+	auth_data->security_profile = sec_prof;
+	auth_data->pqc_profile = pqc_profile_get(sec_prof);
+	if (!auth_data->pqc_profile) {
+		wpa_printf(MSG_DEBUG,
+			   "IEEE 802.1X: No matching PQC profile for security profile %u",
+			   sec_prof);
+		ret = WLAN_STATUS_REJECTED_INVALID_SECURITY_PROFILE;
+		goto err;
+	}
+
+	content = *pos++;
+	if (content == PQC_CONTENT_NONE) {
+		if (needs_contents) {
+			wpa_printf(MSG_DEBUG,
+				   "PQC Parameter element with no content, but contents is required");
+			goto err;
+		}
+		wpa_printf(MSG_DEBUG,
+			   "IEEE 802.1X: No PQC content present in PQC Parameter element");
+	} else if (content != PQC_CONTENT_ML_KEM_ENC_KEY &&
+		   content != PQC_CONTENT_PK_PARAM_AND_ML_KEM_ENC_KEY) {
+		wpa_printf(MSG_INFO,
+			   "Unsupported content presence value (0x%02x) in PQC Parameter element",
+			   content);
+		goto err;
+	} else if (!needs_contents) {
+		wpa_printf(MSG_DEBUG,
+			   "PQC Parameter element with content, but no contents was expected");
+		goto err;
+	}
+
+	if (content == PQC_CONTENT_ML_KEM_ENC_KEY &&
+	    auth_data->pqc_profile->group) {
+		wpa_printf(MSG_INFO,
+			   "IEEE 802.1X: Missing ECDH public key in PQC Parameter element");
+		goto err;
+	}
+
+	if (content == PQC_CONTENT_PK_PARAM_AND_ML_KEM_ENC_KEY &&
+	    !auth_data->pqc_profile->group) {
+		wpa_printf(MSG_INFO,
+			   "IEEE 802.1X: Unexpected ECDH public key in PQC Parameter element for security profile %u",
+			   sec_prof);
+		goto err;
+	}
+
+	/* First handle the DH processing */
+	if (content == PQC_CONTENT_PK_PARAM_AND_ML_KEM_ENC_KEY) {
+		size_t pubkey_len;
+
+		crypto_ecdh_deinit(auth_data->ecdh);
+		auth_data->ecdh = NULL;
+		wpabuf_clear_free(auth_data->dhss);
+		auth_data->dhss = NULL;
+
+		auth_data->ecdh =
+			crypto_ecdh_init(auth_data->pqc_profile->group);
+		if (!auth_data->ecdh) {
+			wpa_printf(MSG_DEBUG,
+				   "IEEE 802.1X: Failed to setup ECDH context");
+			ret = WLAN_STATUS_FINITE_CYCLIC_GROUP_NOT_SUPPORTED;
+			goto err;
+		}
+
+		pubkey_len = crypto_ecdh_prime_len(auth_data->ecdh);
+		if ((size_t) (end - pos) < pubkey_len) {
+			wpa_printf(MSG_DEBUG,
+				   "IEEE 802.1X: Too short PQC Parameter element for public key");
+			ret = WLAN_STATUS_INVALID_PUBLIC_KEY;
+			goto err;
+		}
+
+		wpa_hexdump(MSG_DEBUG, "IEEE 802.1X(PQC): Peer ECDH public key",
+			    pos, pubkey_len);
+
+		auth_data->dhss = crypto_ecdh_set_peerkey(auth_data->ecdh, 0,
+							  pos, pubkey_len);
+		if (!auth_data->dhss) {
+			wpa_printf(MSG_DEBUG, "Invalid peer DH public key");
+			ret = WLAN_STATUS_INVALID_PUBLIC_KEY;
+			goto err;
+		}
+
+		wpa_hexdump_buf_key(MSG_DEBUG,
+				    "IEEE 802.1X(PQC): ECDH shared secret",
+				    auth_data->dhss);
+
+		pos += pubkey_len;
+	}
+
+	/* Now handle ML-KEM processing */
+	if (content == PQC_CONTENT_PK_PARAM_AND_ML_KEM_ENC_KEY ||
+	    content == PQC_CONTENT_ML_KEM_ENC_KEY) {
+		struct crypto_ml_kem *ml_kem;
+		int res;
+
+		ap_sta_free_ml_kem_data(auth_data);
+
+		wpa_hexdump(MSG_DEBUG, "ML-KEM public info", pos, end - pos);
+		ml_kem = crypto_ml_kem_init(auth_data->pqc_profile->kem);
+		if (!ml_kem) {
+			wpa_printf(MSG_INFO,
+				   "IEEE 802.1X: Failed to setup ML-KEM context");
+			ret = WLAN_STATUS_UNSUPPORTED_ML_KEM_PARAMETER;
+			goto err;
+		}
+
+		/*
+		 * Encapsulation includes the FIPS 203, 7.2, encapsulation key
+		 * check, so a failure indicates an invalid key.
+		 */
+		res = crypto_ml_kem_encapsulate(ml_kem, pos, end - pos,
+						&auth_data->ml_kem_ciphertext,
+						&auth_data->ml_kem_ss);
+		crypto_ml_kem_deinit(ml_kem);
+		if (res < 0) {
+			wpa_printf(MSG_INFO,
+				   "IEEE 802.1X: ML-KEM encapsulation failed");
+			ret = WLAN_STATUS_INVALID_ML_KEM_PARAMETER;
+			goto err;
+		}
+
+		wpa_hexdump_buf_key(MSG_DEBUG, "ML-KEM shared secret",
+				    auth_data->ml_kem_ss);
+
+		wpa_hexdump_buf(MSG_DEBUG, "ML-KEM ciphertext",
+				auth_data->ml_kem_ciphertext);
+	}
+
+	ret = WLAN_STATUS_SUCCESS;
+err:
+	return ret;
+}
+#endif /* CONFIG_PQC */
 
 
 u16 wpa_auth_validate_802_1x_frame(struct hostapd_data *hapd,
@@ -2400,25 +3324,33 @@ u16 wpa_auth_validate_802_1x_frame(struct hostapd_data *hapd,
 	bool enc_assoc = ap_sta_support_enc_assoc(hapd,
 						  elems->rsnxe,
 						  elems->rsnxe_len);
+#ifdef CONFIG_PQC
+	bool pmkid_included = false;
+#endif /* CONFIG_PQC */
 
-	/* Per IEEE P802.11bi/D4.0, 12.16.8.3 (IEEE 802.1X), an originator that
+	/* Per IEEE Std 802.11bi, 12.16.8.3 (IEEE 802.1X), an originator that
 	 * sets dot11EPPReAssociationFrameEncryptionSupportActivated to false or
 	 * does not receive the RSNXE from the responder with the
 	 * (Re)Association Frame Encryption Support field set to 1 shall not
 	 * include a Diffie-Hellman Parameter element nor an RSNE nor an RSNXE
 	 * nor a Nonce element in the first Authentication frame for IEEE 802.1X
 	 * authentication.
+	 * Similarly, based on IEEE P802.11bt/D1.0, PQC Parameter element is not
+	 * expected when encrypted association is not used.
 	 */
 	if (!enc_assoc &&
-	    (elems->rsn_ie || elems->nonce || elems->owe_dh)) {
+	    (elems->rsn_ie || elems->nonce || elems->owe_dh ||
+	     elems->pqc_parameter)) {
 		wpa_printf(MSG_INFO,
-			   "Invalid inclusion of RSNE/Nonce/DHE when (Re)Association frame encryption is not supported");
+			   "Invalid inclusion of RSNE/Nonce/DHE/PQC when (Re)Association frame encryption is not supported");
 		return WLAN_STATUS_UNSPECIFIED_FAILURE;
 	}
+
 	if (enc_assoc &&
 	    (!elems->rsn_ie || !elems->nonce ||
-	     elems->nonce_len != WPA_NONCE_LEN || !elems->owe_dh)) {
-		wpa_printf(MSG_ERROR, "Missing RSNE/DHIE/Nonce");
+	     elems->nonce_len != WPA_NONCE_LEN ||
+	     (!elems->owe_dh && !elems->pqc_parameter))) {
+		wpa_printf(MSG_INFO, "Missing RSNE/DHE/Nonce/PQC");
 		return WLAN_STATUS_UNSPECIFIED_FAILURE;
 	}
 
@@ -2438,25 +3370,37 @@ u16 wpa_auth_validate_802_1x_frame(struct hostapd_data *hapd,
 		return WLAN_STATUS_UNSPECIFIED_FAILURE;
 	}
 
+	if (enc_assoc && elems->owe_dh && elems->pqc_parameter) {
+		wpa_printf(MSG_INFO,
+			   "Incorrect inclusion of both DH Parameter element and PQC Parameter element");
+		return WLAN_STATUS_UNSPECIFIED_FAILURE;
+	}
+
 	if (enc_assoc && elems->rsn_ie) {
 		if (!(rsn.pairwise_cipher & hapd->conf->rsn_pairwise)) {
 			wpa_printf(MSG_INFO,
 				   "Invalid pairwise cipher (0x%x) in RSNE",
 				   rsn.pairwise_cipher);
-			return WPA_INVALID_PAIRWISE;
+			return WLAN_STATUS_INVALID_PAIRWISE_CIPHER;
 		}
 		sta->eap_auth_data.cipher = rsn.pairwise_cipher;
 		wpa_printf(MSG_DEBUG, "Received pairwise cipher (0x%x) in RSNE",
 			   rsn.pairwise_cipher);
 
-		if (!(rsn.key_mgmt & hapd->conf->wpa_key_mgmt)) {
+		if (!(rsn.key_mgmt &
+		      (hapd->conf->wpa_key_mgmt |
+		       hostapd_config_sp_key_mgmt(hapd->conf)))) {
 			wpa_printf(MSG_INFO, "Invalid key mgmt (0x%x) in RSNE",
 				   rsn.key_mgmt);
-			return WPA_INVALID_AKMP;
+			return WLAN_STATUS_INVALID_AKMP;
 		}
 		sta->eap_auth_data.akm = rsn.key_mgmt;
 		wpa_printf(MSG_DEBUG, "Received keymgmt (0x%x) in RSNE",
 			   rsn.key_mgmt);
+
+#ifdef CONFIG_PQC
+		pmkid_included = rsn.num_pmkid;
+#endif /* CONFIG_PQC */
 	}
 
 	/* Validate AKM Suite Selector element */
@@ -2467,11 +3411,31 @@ u16 wpa_auth_validate_802_1x_frame(struct hostapd_data *hapd,
 			wpa_printf(MSG_INFO,
 				   "Invalid key mgmt (0x%x) in AKM Suite Selector element",
 				   sta->eap_auth_data.akm);
-			return WPA_INVALID_AKMP;
+			return WLAN_STATUS_INVALID_AKMP;
 		}
 		wpa_printf(MSG_DEBUG,
 			   "Received keymgmt (0x%x) in AKM Suite Selector element",
 			   sta->eap_auth_data.akm);
+	}
+
+	/*
+	 * The rest of the IEEE 802.1X code assumes that a PQC AKM implies a
+	 * valid PQC profile, which is only set when processing the element.
+	 */
+	if (enc_assoc && wpa_key_mgmt_pqc(sta->eap_auth_data.akm) &&
+	    !elems->pqc_parameter) {
+		wpa_printf(MSG_INFO,
+			   "Missing PQC Parameter element for AKM 0x%x",
+			   sta->eap_auth_data.akm);
+		return WLAN_STATUS_UNSPECIFIED_FAILURE;
+	}
+
+	if (enc_assoc && !wpa_key_mgmt_pqc(sta->eap_auth_data.akm) &&
+	    elems->pqc_parameter) {
+		wpa_printf(MSG_INFO,
+			   "Unexpected PQC Parameter element for AKM 0x%x",
+			   sta->eap_auth_data.akm);
+		return WLAN_STATUS_UNSPECIFIED_FAILURE;
 	}
 
 	if (elems->rsnxe) {
@@ -2523,17 +3487,138 @@ u16 wpa_auth_validate_802_1x_frame(struct hostapd_data *hapd,
 		/* Generate shared secret */
 		wpabuf_clear_free(sta->eap_auth_data.dhss);
 		sta->eap_auth_data.dhss = NULL;
+		wpa_hexdump(MSG_DEBUG, "IEEE 802.1X: Peer ECDH public key",
+			    pubkey, pubkey_len);
 		secret = crypto_ecdh_set_peerkey(sta->eap_auth_data.ecdh, 0,
 						 pubkey, pubkey_len);
 		if (!secret) {
 			wpa_printf(MSG_INFO, "Invalid peer public key");
 			return WLAN_STATUS_UNSPECIFIED_FAILURE;
 		}
-		wpa_hexdump_buf_key(MSG_DEBUG, "DH shared secret", secret);
+		wpa_hexdump_buf_key(MSG_DEBUG, "IEEE 802.1X: ECDH shared secret",
+				    secret);
 		sta->eap_auth_data.dhss = secret;
 	}
 
+#ifdef CONFIG_PQC
+	if (elems->pqc_parameter)
+		return wpa_auth_process_pqc_params(hapd, sta, elems,
+						   pmkid_included);
+#endif /* CONFIG_PQC */
+
 	return WLAN_STATUS_SUCCESS;
+}
+
+
+static int ieee80211_802_1x_derive_ptk(struct hostapd_data *hapd,
+				       struct sta_info *sta, const u8 *pmk,
+				       const u8 *aa, bool force_kdk,
+				       enum wpa_alg alg, size_t key_len)
+{
+	size_t kdk_len;
+
+	if (force_kdk ||
+	    (wpa_auth_ap_support_secure_ltf(hapd->wpa_auth) &&
+	     ieee802_11_rsnx_capab_len(sta->eap_auth_data.rsnxe,
+					sta->eap_auth_data.rsnxe_len,
+					WLAN_RSNX_CAPAB_SECURE_LTF)))
+		kdk_len = WPA_KDK_MAX_LEN;
+	else
+		kdk_len = 0;
+
+#ifdef CONFIG_PQC
+	if (wpa_key_mgmt_pqc(sta->eap_auth_data.akm)) {
+		const u8 *dhss = NULL;
+		size_t dhss_len = 0;
+		u8 t[SHA512_MAC_LEN];
+		size_t t_len;
+
+		if (!sta->eap_auth_data.ml_kem_ss) {
+			if (sta->eap_auth_data.auth_success) {
+				wpa_printf(MSG_INFO,
+					   "PQC: Missing ML-KEM shared secret for PTK derivation");
+				return -1;
+			}
+
+			wpa_printf(MSG_DEBUG,
+				   "PQC: No ML-KEM shared secret available yet, skip PTK derivation for now");
+			return 0;
+		}
+
+		if (!sta->eap_auth_data.transcript) {
+			wpa_printf(MSG_INFO,
+				   "PQC: Missing transcript hash for PTK derivation");
+			return -1;
+		}
+
+		t_len = sizeof(t);
+		if (crypto_hash_finish(sta->eap_auth_data.transcript,
+				       t, &t_len) < 0) {
+			wpa_printf(MSG_DEBUG,
+				   "PQC: Failed to calculate transcript hash");
+			return -1;
+		}
+		sta->eap_auth_data.transcript = NULL;
+
+		/* DHss is not present for PQC constraint 0 (no group) */
+		if (sta->eap_auth_data.dhss) {
+			dhss = wpabuf_head_u8(sta->eap_auth_data.dhss);
+			dhss_len = wpabuf_len(sta->eap_auth_data.dhss);
+		}
+
+		if (pqc_pmk_to_ptk(pmk, sta->eap_auth_data.pmk_len,
+				   sta->addr, aa,
+				   sta->eap_auth_data.pqc_profile->hash,
+				   sta->eap_auth_data.cipher,
+				   dhss, dhss_len,
+				   wpabuf_head_u8(sta->eap_auth_data.ml_kem_ss),
+				   t, t_len,
+				   &sta->eap_auth_data.ptk,
+				   kdk_len)) {
+			wpa_printf(MSG_INFO, "PQC: Failed to derive the PTK");
+			return -1;
+		}
+
+		/* Delete PQC specific data after PTK derivation */
+		wpabuf_clear_free(sta->eap_auth_data.ml_kem_ss);
+		sta->eap_auth_data.ml_kem_ss = NULL;
+		goto ptk_done;
+	}
+#endif /* CONFIG_PQC */
+
+	if (wpa_auth_802_1x_pmk_to_ptk(
+		    pmk, sta->eap_auth_data.pmk_len,
+		    sta->addr, aa,
+		    sta->eap_auth_data.snonce,
+		    sta->eap_auth_data.anonce,
+		    sta->eap_auth_data.akm,
+		    sta->eap_auth_data.cipher,
+		    wpabuf_head_u8(sta->eap_auth_data.dhss),
+		    wpabuf_len(sta->eap_auth_data.dhss),
+		    &sta->eap_auth_data.ptk, kdk_len)) {
+		wpa_printf(MSG_INFO, "Failed to derive the PTK");
+		return -1;
+	}
+#ifdef CONFIG_PQC
+ptk_done:
+#endif /* CONFIG_PQC */
+
+	/* Delete DHss after successful PTK derivation */
+	wpabuf_clear_free(sta->eap_auth_data.dhss);
+	sta->eap_auth_data.dhss = NULL;
+
+	wpa_printf(MSG_DEBUG, "PTK derived successfully");
+
+	if (wpa_auth_802_1x_set_key(hapd->wpa_auth,
+				    alg, sta->addr,
+				    sta->eap_auth_data.ptk.tk,
+				    key_len)) {
+		wpa_printf(MSG_INFO, "Failed to set the TK to the driver");
+		return -1;
+	}
+
+	sta->eap_auth_data.add_mic = true;
+	return 0;
 }
 
 
@@ -2584,7 +3669,7 @@ void ieee80211_send_eap_req(struct hostapd_data *hapd, struct sta_info *sta,
 	if (enc_assoc && eap_req_len > 0 && eap_req[0] == 3) {
 		u8 msk[2 * PMK_LEN] = { 0 };
 		size_t _len = 2 * PMK_LEN;
-		size_t pmk_len, kdk_len;
+		size_t pmk_len;
 		bool is_ml = ap_sta_is_mld(hapd, sta);
 		enum wpa_alg alg =
 			wpa_cipher_to_alg(sta->eap_auth_data.cipher);
@@ -2605,9 +3690,9 @@ void ieee80211_send_eap_req(struct hostapd_data *hapd, struct sta_info *sta,
 			aa = hapd->mld->mld_addr;
 #endif /* CONFIG_IEEE80211BE */
 
-		/* Per IEEE 802.11bi/D4.0, 12.16.5 (IEEE 802.1X authentication
-		 * utilizing Authentication frames), if the IEEE 802.1X
-		 * authentication is successful, the Status Code field
+		/* Per IEEE Std 802.11bi-2026, 12.16.5 (IEEE 802.1X
+		 * authentication utilizing Authentication frames), if the IEEE
+		 * 802.1X authentication is successful, the Status Code field
 		 * is set to 802_1_X_AUTH_SUCCESS. */
 		status = WLAN_STATUS_802_1_X_AUTH_SUCCESS;
 		/* TODO: If the IEEE 802.1X authentication fails,
@@ -2620,50 +3705,38 @@ void ieee80211_send_eap_req(struct hostapd_data *hapd, struct sta_info *sta,
 			return;
 		}
 
-		if (wpa_key_mgmt_sha384(sta->eap_auth_data.akm))
+		if (0) {
+#ifdef CONFIG_PQC
+		} else if (wpa_key_mgmt_pqc(sta->eap_auth_data.akm) &&
+			   sta->eap_auth_data.pqc_profile) {
+			pmk_len = wpa_hash_len(
+				sta->eap_auth_data.pqc_profile->hash);
+#endif /* CONFIG_PQC */
+		} else if (wpa_key_mgmt_sha384(sta->eap_auth_data.akm))
 			pmk_len = PMK_LEN_SUITE_B_192;
 		else
 			pmk_len = PMK_LEN;
 
+		if (_len < pmk_len) {
+			wpa_printf(MSG_INFO,
+				   "IEEE 802.1X: MSK too short (%zu) for PMK length %zu",
+				   _len, pmk_len);
+			os_free(data);
+			return;
+		}
+
 		sta->eap_auth_data.pmk_len = pmk_len;
 		os_memcpy(sta->eap_auth_data.pmk, msk, pmk_len);
 
-		if (force_kdk ||
-		    (wpa_auth_ap_support_secure_ltf(hapd->wpa_auth) &&
-		     ieee802_11_rsnx_capab(sta->eap_auth_data.rsnxe,
-					   WLAN_RSNX_CAPAB_SECURE_LTF)))
-			kdk_len = WPA_KDK_MAX_LEN;
-		else
-			kdk_len = 0;
-		if (wpa_auth_802_1x_pmk_to_ptk(
-			    msk, sta->eap_auth_data.pmk_len,
-			    sta->addr, aa,
-			    sta->eap_auth_data.snonce,
-			    sta->eap_auth_data.anonce,
-			    sta->eap_auth_data.akm,
-			    sta->eap_auth_data.cipher,
-			    wpabuf_head_u8(sta->eap_auth_data.dhss),
-			    wpabuf_len(sta->eap_auth_data.dhss),
-			    &sta->eap_auth_data.ptk, kdk_len)) {
-			wpa_printf(MSG_INFO, "Failed to derive the PTK");
-			os_free(data);
-			return;
-		}
-		wpa_printf(MSG_DEBUG, "PTK derived successfully");
-
-		if (wpa_auth_802_1x_set_key(hapd->wpa_auth,
-					    alg, sta->addr,
-					    sta->eap_auth_data.ptk.tk,
-					    key_len)) {
-			wpa_printf(MSG_INFO,
-				   "Failed to set the TK to the driver");
+		if (ieee80211_802_1x_derive_ptk(hapd, sta, msk, aa,
+						force_kdk, alg, key_len)) {
 			os_free(data);
 			return;
 		}
 
-		/* Delete DHss after successful PTK derivation */
-		wpabuf_clear_free(sta->eap_auth_data.dhss);
-		sta->eap_auth_data.dhss = NULL;
+#ifdef CONFIG_PQC
+		sta->eap_auth_data.auth_success = true;
+#endif /* CONFIG_PQC */
 
 		/* TODO: Fill session_timeout? */
 		wpa_hexdump_key(MSG_DEBUG, "IEEE802.1X: Cache PMK",
@@ -2673,13 +3746,20 @@ void ieee80211_send_eap_req(struct hostapd_data *hapd, struct sta_info *sta,
 					     sta->eap_auth_data.ptk.kck,
 					     sta->eap_auth_data.ptk.kck_len,
 					     aa, sta->addr, 0, sta->eapol_sm,
-					     sta->eap_auth_data.akm);
+					     sta->eap_auth_data.akm,
+					     RSN_HASH_NOT_SPECIFIED);
 		if (!entry) {
 			wpa_printf(MSG_INFO, "Failed to add PMKSA entry");
 			return;
 		}
 		os_memcpy(sta->eap_auth_data.epp_pmkid_cur, entry->pmkid,
 			  PMKID_LEN);
+		if (!sta->wpa_sm)
+			sta->wpa_sm = wpa_auth_sta_init(hapd->wpa_auth,
+							sta->addr, NULL);
+		wpa_auth_sm_set_pmksa_epp(sta->wpa_sm, entry);
+		sta->epp_eap_done = true;
+		ieee802_1x_notify_port_valid(sta->eapol_sm, true);
 	}
 
 	reply = prepare_802_1x_auth_resp(hapd, sta, auth_transaction, status,
@@ -2692,13 +3772,37 @@ void ieee80211_send_eap_req(struct hostapd_data *hapd, struct sta_info *sta,
 
 
 static void handle_auth_802_1x(struct hostapd_data *hapd, struct sta_info *sta,
-			       const u8 *pos, size_t len, u16 auth_alg,
+			       const struct ieee80211_mgmt *mgmt, size_t mgmt_len,
 			       u16 auth_transaction)
 {
 	struct ieee802_1x_hdr *eapol_pdu;
 	u16 encap_len, resp = WLAN_STATUS_SUCCESS;
 	const u8 *end;
 	struct wpabuf *reply;
+	bool force_kdk = false;
+	const u8 *pos = mgmt->u.auth.variable;
+	size_t len = mgmt_len - IEEE80211_HDRLEN - sizeof(mgmt->u.auth);
+
+#ifdef CONFIG_TESTING_OPTIONS
+	force_kdk = hapd->conf->force_kdk_derivation;
+#endif /* CONFIG_TESTING_OPTIONS */
+
+	/*
+	 * A peer that does not receive the response in time might retransmit
+	 * the Authentication frame with a new sequence number. Since the local
+	 * state machine has already advanced, reprocessing such a frame would
+	 * fail (sending a response to the peer that would terminate the
+	 * connection). Ignore retransmissions of old Authentication frames.
+	 */
+	if (auth_transaction == 1) {
+		sta->eap_auth_data.auth_transaction = 0;
+	} else if (auth_transaction <= sta->eap_auth_data.auth_transaction) {
+		wpa_printf(MSG_DEBUG,
+			   "IEEE 802.1X: Drop retransmitted Authentication frame (transaction %u <= %u)",
+			   auth_transaction,
+			   sta->eap_auth_data.auth_transaction);
+		return;
+	}
 
 	if (len < 2) {
 		wpa_printf(MSG_INFO, "Missing Encapsulation Length field");
@@ -2751,6 +3855,58 @@ static void handle_auth_802_1x(struct hostapd_data *hapd, struct sta_info *sta,
 		if (resp)
 			goto fail;
 
+		if (add_to_auth_transcript(
+			    sta, (const u8 *) &mgmt->u.auth,
+			    mgmt_len - IEEE80211_HDRLEN,
+			    auth_transaction) < 0) {
+			wpa_printf(MSG_INFO,
+				   "IEEE 802.1X: Failed to add RX Authentication frame to transcript");
+			resp = WLAN_STATUS_UNSPECIFIED_FAILURE;
+			goto fail;
+		}
+
+		/* Validate Security Profile element, if present */
+		if (hapd->conf->security_profiles && elems.security_profile) {
+			const struct security_profile_entry *sp = NULL;
+
+			wpa_hexdump(MSG_DEBUG,
+				    "STA Security Profile element body in 802.1X auth",
+				    elems.security_profile,
+				    elems.security_profile_len);
+
+			if (!validate_sta_security_profile(
+				    hapd, sta, false,
+				    elems.rsn_ie, elems.rsn_ie_len,
+				    elems.rsnxe, elems.rsnxe_len,
+				    elems.security_profile,
+				    elems.security_profile_len,
+				    &sp)) {
+				wpa_printf(MSG_INFO,
+					   "Rejecting 802.1X auth from " MACSTR
+					   " - Security Profile element mismatch",
+					   MAC2STR(sta->addr));
+				resp = WLAN_STATUS_REJECTED_INVALID_SECURITY_PROFILE;
+				goto fail;
+			}
+
+#ifdef CONFIG_PQC
+			if (sta->eap_auth_data.pqc_profile &&
+			    (!sp ||
+			     sta->eap_auth_data.security_profile !=
+			     sp->number)) {
+				wpa_printf(
+					MSG_INFO,
+					"Rejecting 802.1X auth from " MACSTR
+					" - Security profile mismatch (SP=%d != PQC=%u)",
+					MAC2STR(sta->addr),
+					sp ? sp->number : -1,
+					sta->eap_auth_data.security_profile);
+				resp = WLAN_STATUS_REJECTED_INVALID_SECURITY_PROFILE;
+				goto fail;
+			}
+#endif /* CONFIG_PQC */
+		}
+
 		enc_assoc = ap_sta_support_enc_assoc(hapd, elems.rsnxe,
 						     elems.rsnxe_len);
 
@@ -2771,12 +3927,7 @@ static void handle_auth_802_1x(struct hostapd_data *hapd, struct sta_info *sta,
 		for (i = 0; i < data.num_pmkid; i++) {
 			const u8 *aa;
 			enum wpa_alg alg;
-			size_t key_len, kdk_len;
-#ifdef CONFIG_TESTING_OPTIONS
-			bool force_kdk = hapd->conf->force_kdk_derivation;
-#else /* CONFIG_TESTING_OPTIONS */
-			bool force_kdk = false;
-#endif /* CONFIG_TESTING_OPTIONS */
+			size_t key_len;
 
 			wpa_hexdump(MSG_DEBUG, "RSNE: STA PMKID",
 				    &data.pmkid[i * PMKID_LEN], PMKID_LEN);
@@ -2808,50 +3959,42 @@ static void handle_auth_802_1x(struct hostapd_data *hapd, struct sta_info *sta,
 				return;
 			}
 
-			if (force_kdk ||
-			    (wpa_auth_ap_support_secure_ltf(hapd->wpa_auth) &&
-			     ieee802_11_rsnx_capab(sta->eap_auth_data.rsnxe,
-						   WLAN_RSNX_CAPAB_SECURE_LTF)))
-				kdk_len = WPA_KDK_MAX_LEN;
-			else
-				kdk_len = 0;
+			sta->eap_auth_data.pmk_len = cached_pmk->pmk_len;
 
-			if (wpa_auth_802_1x_pmk_to_ptk(
-				    cached_pmk->pmk, cached_pmk->pmk_len,
-				    sta->addr, aa,
-				    sta->eap_auth_data.snonce,
-				    sta->eap_auth_data.anonce,
-				    sta->eap_auth_data.akm,
-				    sta->eap_auth_data.cipher,
-				    wpabuf_head_u8(sta->eap_auth_data.dhss),
-				    wpabuf_len(sta->eap_auth_data.dhss),
-				    &sta->eap_auth_data.ptk, kdk_len)) {
-				wpa_printf(MSG_INFO, "Failed to derive PTK");
+			/*
+			 * Build the last Authentication frame from the AP and
+			 * add it to the transcript, as it is needed for PTK
+			 * derivation for PQC AKMs.
+			 */
+			if (add_last_8021x_auth_transcript(
+				    hapd, sta, sta->addr, auth_transaction + 1,
+				    WLAN_STATUS_SUCCESS, reply) < 0) {
+				wpa_printf(MSG_INFO,
+					   "Failed to add the last Authentication frame to transcript");
+				wpabuf_free(reply);
 				resp = WLAN_STATUS_UNSPECIFIED_FAILURE;
 				goto fail;
 			}
-			wpa_printf(MSG_DEBUG, "PTK derived successfully");
 
-			if (wpa_auth_802_1x_set_key(hapd->wpa_auth, alg,
-						    sta->addr,
-						    sta->eap_auth_data.ptk.tk,
-						    key_len)) {
-				wpa_printf(MSG_INFO,
-					   "Failed to set TK to driver");
+			if (ieee80211_802_1x_derive_ptk(hapd, sta,
+							cached_pmk->pmk, aa,
+							force_kdk, alg,
+							key_len) < 0) {
+				wpabuf_free(reply);
+				reply = NULL;
 				resp = WLAN_STATUS_UNSPECIFIED_FAILURE;
 				goto fail;
 			}
 
 			sta->flags |= WLAN_STA_AUTH;
 			sta->auth_alg = WLAN_AUTH_802_1X;
-			sta->eap_auth_data.add_mic = true;
 			send_8021x_auth_reply(hapd, sta, auth_transaction + 1,
 					      WLAN_STATUS_SUCCESS, reply);
-			/* Delete DHss after successful PTK derivation */
-			wpabuf_clear_free(sta->eap_auth_data.dhss);
-			sta->eap_auth_data.dhss = NULL;
 			return;
 		}
+
+		/* Drop ML-KEM context for the rejected PMKSA */
+		ap_sta_free_ml_kem_data(&sta->eap_auth_data);
 
 		/* Start EAPOL SM to process EAPOL PDU */
 		if (!sta->eapol_sm) {
@@ -2860,7 +4003,118 @@ static void handle_auth_802_1x(struct hostapd_data *hapd, struct sta_info *sta,
 				return;
 		}
 
-		ieee802_1x_eapol_sm_set_port_enabled(sta->eapol_sm, true);
+		ieee802_1x_notify_port_enabled(sta->eapol_sm, true);
+#ifdef CONFIG_PQC
+	} else if (sta->eap_auth_data.auth_success &&
+		   wpa_key_mgmt_pqc(sta->eap_auth_data.akm)) {
+		struct ieee802_11_elems elems;
+		struct rsn_pmksa_cache_entry *cached_pmk = NULL;
+		const u8 *aa = hapd->own_addr;
+		int cipher = sta->eap_auth_data.cipher;
+
+#ifdef CONFIG_IEEE80211BE
+		if (ap_sta_is_mld(hapd, sta))
+			aa = hapd->mld->mld_addr;
+#endif /* CONFIG_IEEE80211BE */
+
+		if (add_to_auth_transcript(
+			    sta, (const u8 *) &mgmt->u.auth,
+			    mgmt_len - IEEE80211_HDRLEN,
+			    auth_transaction) < 0) {
+			wpa_printf(MSG_INFO,
+				   "IEEE 802.1X: Failed to add RX Authentication frame to transcript");
+			resp = WLAN_STATUS_UNSPECIFIED_FAILURE;
+			goto fail;
+		}
+
+		if (ieee802_11_parse_elems(pos, end - pos,
+					   &elems, 1) == ParseFailed) {
+			wpa_printf(MSG_INFO,
+				   "IEEE 802.1X: Could not parse elements");
+			resp = WLAN_STATUS_UNSPECIFIED_FAILURE;
+			goto fail;
+		}
+
+		if (!elems.pqc_parameter ||
+		    wpa_auth_process_pqc_params(
+			    hapd, sta, &elems, true) != WLAN_STATUS_SUCCESS) {
+			wpa_printf(MSG_INFO,
+				   "IEEE 802.1X: Missing or failed to process PQC Parameter element: %u",
+				   !!elems.pqc_parameter);
+			resp = WLAN_STATUS_UNSPECIFIED_FAILURE;
+			goto fail;
+		}
+
+		cached_pmk = pmksa_cache_search(
+			hapd, NULL, sta->eap_auth_data.epp_pmkid_cur,
+			ap_sta_is_mld(hapd, sta));
+		if (!cached_pmk) {
+			wpa_printf(MSG_INFO,
+				   "IEEE 802.1X: No matching PMKSA cache entry found for PMKID in RSNXE");
+			resp = WLAN_STATUS_UNSPECIFIED_FAILURE;
+			goto fail;
+		}
+
+		reply = prepare_802_1x_auth_resp(hapd, sta,
+						 auth_transaction + 1,
+						 WLAN_STATUS_SUCCESS,
+						 cached_pmk, NULL, 0);
+		if (!reply) {
+			wpa_printf(MSG_INFO,
+				   "Failed to prepare IEEE 802.1X Authentication frame");
+			resp = WLAN_STATUS_UNSPECIFIED_FAILURE;
+			goto fail;
+		}
+
+		/*
+		 * Build the last Authentication frame from the AP and add it to
+		 * the transcript, as it is needed for PTK derivation for PQC
+		 * AKMs.
+		 */
+		if (add_last_8021x_auth_transcript(hapd, sta, sta->addr,
+						   auth_transaction + 1,
+						   WLAN_STATUS_SUCCESS,
+						   reply) < 0) {
+			wpa_printf(MSG_INFO,
+				   "Failed to add the last Authentication frame to transcript");
+			wpabuf_free(reply);
+			resp = WLAN_STATUS_UNSPECIFIED_FAILURE;
+			goto fail;
+		}
+
+		if (ieee80211_802_1x_derive_ptk(hapd, sta, cached_pmk->pmk,
+						aa, force_kdk,
+						wpa_cipher_to_alg(cipher),
+						wpa_cipher_key_len(cipher)) < 0) {
+			wpabuf_free(reply);
+			reply = NULL;
+			resp = WLAN_STATUS_UNSPECIFIED_FAILURE;
+			goto fail;
+		}
+
+		sta->flags |= WLAN_STA_AUTH;
+		sta->auth_alg = WLAN_AUTH_802_1X;
+
+		/* Clear EAP authentication state to avoid leaving it available
+		 * for the next one if the STA were to try to authenticate
+		 * again. */
+		sta->eap_auth_data.auth_success = false;
+		ap_sta_free_ml_kem_data(&sta->eap_auth_data);
+
+		send_8021x_auth_reply(hapd, sta, auth_transaction + 1,
+				      WLAN_STATUS_SUCCESS, reply);
+		return;
+	} else {
+		if (add_to_auth_transcript(
+			    sta, (const u8 *) &mgmt->u.auth,
+			    mgmt_len - IEEE80211_HDRLEN,
+			    auth_transaction) < 0) {
+			wpa_printf(MSG_INFO,
+				   "IEEE 802.1X: Failed to add RX Authentication frame to transcript");
+			resp = WLAN_STATUS_UNSPECIFIED_FAILURE;
+			goto fail;
+		}
+#endif /* CONFIG_PQC */
 	}
 
 	/* Forward the extracted EAP PDU to AS */
@@ -2874,6 +4128,12 @@ fail:
 	if (reply)
 		send_8021x_auth_reply(hapd, sta, auth_transaction + 1, resp,
 				      reply);
+
+	/* Clear EAP and key management data on failure */
+#ifdef CONFIG_PQC
+	sta->eap_auth_data.auth_success = false;
+	ap_sta_free_ml_kem_data(&sta->eap_auth_data);
+#endif /* CONFIG_PQC */
 }
 
 #endif /* CONFIG_IEEE8021X_AUTH */
@@ -2964,6 +4224,8 @@ void handle_auth_fils(struct hostapd_data *hapd, struct sta_info *sta,
 		wpabuf_free(sta->fils_g_sta);
 		sta->fils_g_sta = wpabuf_alloc_copy(pos, elem_len);
 		wpabuf_clear_free(sta->fils_dh_ss);
+		wpa_hexdump(MSG_DEBUG, "FILS: Peer ECDH public key",
+			    pos, elem_len);
 		sta->fils_dh_ss = crypto_ecdh_set_peerkey(sta->fils_ecdh, 1,
 							  pos, elem_len);
 		if (!sta->fils_dh_ss) {
@@ -3017,7 +4279,7 @@ void handle_auth_fils(struct hostapd_data *hapd, struct sta_info *sta,
 				  elems.rsnxe ? elems.rsnxe - 2 : NULL,
 				  elems.rsnxe ? elems.rsnxe_len + 2 : 0,
 				  elems.mdie, elems.mdie_len, NULL, 0, NULL,
-				  ap_sta_is_mld(hapd, sta));
+				  ap_sta_is_mld(hapd, sta), NULL);
 	resp = wpa_res_to_status_code(res);
 	if (resp != WLAN_STATUS_SUCCESS)
 		goto fail;
@@ -3108,6 +4370,13 @@ void handle_auth_fils(struct hostapd_data *hapd, struct sta_info *sta,
 			goto fail;
 #endif /* CONFIG_NO_RADIUS */
 		}
+	}
+
+	if (hapd->conf->security_profiles) {
+		resp = validate_security_profile(hapd, sta, false, &elems,
+						 "FILS", NULL);
+		if (!resp)
+			goto fail;
 	}
 
 fail:
@@ -3709,8 +4978,24 @@ static int hapd_pasn_send_mlme(void *ctx, const u8 *data, size_t data_len,
 			       int noack, unsigned int freq, unsigned int wait)
 {
 	struct hostapd_data *hapd = ctx;
+	struct sta_info *sta;
+	int res;
+	const struct ieee80211_mgmt *mgmt;
 
-	return hostapd_drv_send_mlme(hapd, data, data_len, 0, NULL, 0, 0);
+	res = hostapd_drv_send_mlme(hapd, data, data_len, 0, NULL, 0, 0);
+	if (res)
+		return res;
+
+	if (data_len < offsetof(struct ieee80211_mgmt, u.auth.variable))
+		return 0;
+
+	mgmt = (const struct ieee80211_mgmt *) data;
+	sta = ap_get_sta(hapd, mgmt->da);
+	if (!sta)
+		return 0;
+
+	sta->last_tx_auth_status = le_to_host16(mgmt->u.auth.status_code);
+	return 0;
 }
 
 
@@ -3899,7 +5184,7 @@ static void hapd_initialize_pasn(struct hostapd_data *hapd,
 	pasn->pmksa_caching_privacy = hapd->conf->pmksa_caching_privacy;
 #endif /* CONFIG_PMKSA_PRIVACY */
 #if defined(CONFIG_IEEE80211BE) && defined(CONFIG_ENC_ASSOC)
-	/* Per IEEE802.11bi/D4.0, 12.16.9 (Enhanced privacy
+	/* Per IEEE Std 802.11bi-2026, 12.16.9 (Enhanced privacy
 	 * protection key exchange), if (Re)Association frame
 	 * Encryption is activated, KEK in PASN shall be true.
 	 */
@@ -3909,9 +5194,7 @@ static void hapd_initialize_pasn(struct hostapd_data *hapd,
 		pasn_set_own_mld_addr(pasn, hapd->mld->mld_addr);
 #endif /* CONFIG_IEEE80211BE && CONFIG_ENC_ASSOC */
 	pasn_set_peer_addr(pasn, sta->addr);
-	pasn_set_wpa_key_mgmt(pasn, hapd->conf->wpa_key_mgmt |
-			      hapd->conf->rsn_override_key_mgmt |
-			      hapd->conf->rsn_override_key_mgmt_2);
+	pasn_set_wpa_key_mgmt(pasn, hostapd_config_all_key_mgmt(hapd->conf));
 	pasn_set_rsn_pairwise(pasn, hapd->conf->rsn_pairwise |
 			      hapd->conf->rsn_override_pairwise);
 	pasn_set_mfp(pasn, hapd->conf->ieee80211w);
@@ -3926,6 +5209,7 @@ static void hapd_initialize_pasn(struct hostapd_data *hapd,
 
 #ifdef CONFIG_TESTING_OPTIONS
 	pasn->corrupt_mic = hapd->conf->pasn_corrupt_mic;
+	pasn->uncompressed = hapd->conf->pasn_ecdh_uncompressed;
 	pasn->pasn_test_groups = hapd->conf->pasn_test_groups;
 	if (hapd->conf->force_kdk_derivation)
 		pasn_enable_kdk_derivation(pasn);
@@ -3956,6 +5240,8 @@ static void hapd_initialize_pasn(struct hostapd_data *hapd,
 	pasn->comeback_idx = hapd->comeback_idx;
 	pasn->comeback_key =  hapd->comeback_key;
 	pasn->comeback_pending_idx = hapd->comeback_pending_idx;
+
+	pasn->sec_prof_enabled = hapd->conf->security_profiles;
 }
 
 
@@ -4021,10 +5307,22 @@ static void hapd_pasn_update_params(struct hostapd_data *hapd,
 		return;
 	}
 
-	if (!(rsn_data.key_mgmt & pasn->wpa_key_mgmt) ||
-	    !(rsn_data.pairwise_cipher & pasn->rsn_pairwise)) {
-		wpa_printf(MSG_DEBUG, "PASN: Mismatch in AKMP/cipher");
+	if (!(rsn_data.key_mgmt & pasn->wpa_key_mgmt)) {
+		wpa_printf(MSG_DEBUG, "PASN: Mismatch in AKMP");
 		return;
+	}
+
+	if (hapd->conf->security_profiles && sta->sec_prof_used) {
+		if (!(rsn_data.pairwise_cipher & WPA_CIPHER_GCMP_256)) {
+			wpa_printf(MSG_DEBUG,
+				   "PASN: Pairwise cipher not allowed for security profile");
+			return;
+		}
+	} else {
+		if (!(rsn_data.pairwise_cipher & pasn->rsn_pairwise)) {
+			wpa_printf(MSG_DEBUG, "PASN: Mismatch in cipher");
+			return;
+		}
 	}
 
 #ifdef CONFIG_ENC_ASSOC
@@ -4093,10 +5391,9 @@ static void handle_auth_pasn(struct hostapd_data *hapd, struct sta_info *sta,
 			     u16 trans_seq, u16 status)
 {
 	int ret;
-#ifdef CONFIG_P2P
 	struct ieee802_11_elems elems;
 
-	if (len < 24) {
+	if (len < offsetof(struct ieee80211_mgmt, u.auth.variable)) {
 		wpa_printf(MSG_DEBUG, "PASN: Too short Management frame");
 		return;
 	}
@@ -4110,6 +5407,7 @@ static void handle_auth_pasn(struct hostapd_data *hapd, struct sta_info *sta,
 		return;
 	}
 
+#ifdef CONFIG_P2P
 	if ((hapd->conf->p2p & (P2P_ENABLED | P2P_GROUP_OWNER)) ==
 	    (P2P_ENABLED | P2P_GROUP_OWNER) &&
 	    hapd->p2p && elems.p2p2_ie && elems.p2p2_ie_len) {
@@ -4148,6 +5446,35 @@ static void handle_auth_pasn(struct hostapd_data *hapd, struct sta_info *sta,
 		}
 
 		hapd_initialize_pasn(hapd, sta);
+
+		/* Security Profile element validation during PASN frame 1.
+		 * If the first Authentication frame includes an RSNE, RSNXE,
+		 * and a Security Profile element the AP must verify these
+		 * match an advertised profile; reject with
+		 * REJECTED_INVALID_SECURITY_PROFILE on mismatch.
+		 */
+		if (hapd->conf->security_profiles &&
+		    validate_security_profile(hapd, sta, false, &elems, "PASN",
+					      NULL)) {
+			wpa_printf(MSG_INFO, "PASN: Rejecting auth from " MACSTR
+				   " - security profile mismatch",
+				   MAC2STR(sta->addr));
+			send_auth_reply(
+				hapd, sta, mgmt->sa,
+				le_to_host16(mgmt->u.auth.auth_alg),
+				WLAN_AUTH_TR_SEQ_PASN_AUTH2,
+				WLAN_STATUS_REJECTED_INVALID_SECURITY_PROFILE,
+				NULL, 0,
+				"pasn-sec-profile-reject");
+			/* Do not free the STA here: the reply frame queued
+			 * above has not been transmitted yet. Let the
+			 * deferred added_unassoc cleanup in handle_auth_cb()
+			 * free it once the TX status is known. */
+			return;
+		}
+
+		if (sta->sec_prof_used)
+			sta->pasn->sec_prof_used = true;
 
 		hapd_pasn_update_params(hapd, sta, mgmt, len);
 		ret = handle_auth_pasn_1(sta->pasn, hapd->own_addr, sta->addr,
@@ -4301,6 +5628,7 @@ static void handle_auth(struct hostapd_data *hapd,
 
 #ifdef CONFIG_IEEE8021X_AUTH
 	if (auth_alg == WLAN_AUTH_802_1X &&
+	    !hostapd_pqc_enabled(hapd->conf) &&
 	    !hapd->conf->eap_using_authentication_frames) {
 		wpa_printf(MSG_INFO,
 			   "Unsupported authentication algorithm (%d)",
@@ -4325,9 +5653,7 @@ static void handle_auth(struct hostapd_data *hapd,
 #endif /* CONFIG_IEEE80211R_AP */
 #ifdef CONFIG_SAE
 	      (hapd->conf->wpa &&
-	       wpa_key_mgmt_sae(hapd->conf->wpa_key_mgmt |
-				hapd->conf->rsn_override_key_mgmt |
-				hapd->conf->rsn_override_key_mgmt_2) &&
+	       wpa_key_mgmt_sae(hostapd_config_all_key_mgmt(hapd->conf)) &&
 	       auth_alg == WLAN_AUTH_SAE) ||
 #endif /* CONFIG_SAE */
 #ifdef CONFIG_FILS
@@ -4344,15 +5670,15 @@ static void handle_auth(struct hostapd_data *hapd,
 #endif /* CONFIG_PASN */
 #ifdef CONFIG_ENC_ASSOC
 	      (hapd->conf->wpa &&
-	       ((hapd->conf->wpa_key_mgmt |
-		 hapd->conf->rsn_override_key_mgmt |
-		 hapd->conf->rsn_override_key_mgmt_2) & WPA_KEY_MGMT_EPPKE) &&
+	       ((hostapd_config_all_key_mgmt(hapd->conf)) &
+		WPA_KEY_MGMT_EPPKE) &&
 	       hapd->conf->assoc_frame_encryption &&
 	       auth_alg == WLAN_AUTH_EPPKE) ||
 #endif /* CONFIG_ENC_ASSOC */
 #ifdef CONFIG_IEEE8021X_AUTH
 	      (hapd->conf->wpa &&
-	       wpa_key_mgmt_wpa_ieee8021x(hapd->conf->wpa_key_mgmt) &&
+	       (wpa_key_mgmt_wpa_ieee8021x(hapd->conf->wpa_key_mgmt) ||
+		hostapd_pqc_enabled(hapd->conf)) &&
 	       auth_alg == WLAN_AUTH_802_1X) ||
 #endif /* CONFIG_IEEE8021X_AUTH */
 	      ((hapd->conf->auth_algs & WPA_AUTH_ALG_SHARED) &&
@@ -4551,6 +5877,7 @@ static void handle_auth(struct hostapd_data *hapd,
 	if (auth_alg == WLAN_AUTH_EPPKE || auth_alg == WLAN_AUTH_802_1X) {
 		wpa_printf(MSG_DEBUG, "Mark the station as an EPP peer");
 		sta->epp_sta = true;
+		sta->epp_eap_done = false;
 	}
 #endif /* CONFIG_ENC_ASSOC || CONFIG_IEEE8021X_AUTH */
 
@@ -4586,13 +5913,16 @@ static void handle_auth(struct hostapd_data *hapd,
 		     !ap_sta_is_authorized(sta)) && sta->wpa_sm) {
 			struct wpa_state_machine *sm = sta->wpa_sm;
 
+			clear_wpa_sm_for_each_partner_link(hapd, sta);
 			clear_wpa_sm_for_all_sta(hapd, sm);
 			wpa_auth_sta_deinit(sm);
 			sta->wpa_sm = NULL;
-			clear_wpa_sm_for_each_partner_link(hapd, sta);
 		}
 	}
 #endif /* CONFIG_IEEE80211BE */
+
+	wpabuf_free(sta->unacked_assoc_resp);
+	sta->unacked_assoc_resp = NULL;
 
 	sta->last_seq_ctrl = seq_ctrl;
 	sta->last_subtype = WLAN_FC_STYPE_AUTH;
@@ -4684,6 +6014,23 @@ static void handle_auth(struct hostapd_data *hapd,
 			resp = WLAN_STATUS_UNSPECIFIED_FAILURE;
 			goto fail;
 		}
+		if (hapd->conf->security_profiles) {
+			struct ieee802_11_elems elems;
+			size_t auth_var_len = len - IEEE80211_HDRLEN -
+				sizeof(mgmt->u.auth);
+
+			if (ieee802_11_parse_elems(mgmt->u.auth.variable,
+						   auth_var_len, &elems,
+						   1) == ParseFailed) {
+				wpa_printf(MSG_DEBUG,
+					   "Failed to parse elements in %s",
+					   __func__);
+				goto fail;
+			}
+			if (validate_security_profile(hapd, sta, false, &elems,
+						      "FT", NULL))
+				goto fail;
+		}
 		wpa_ft_process_auth(sta->wpa_sm,
 				    auth_transaction, mgmt->u.auth.variable,
 				    len - IEEE80211_HDRLEN -
@@ -4724,10 +6071,7 @@ static void handle_auth(struct hostapd_data *hapd,
 #endif /* CONFIG_FILS */
 #ifdef CONFIG_IEEE8021X_AUTH
 	case WLAN_AUTH_802_1X:
-		handle_auth_802_1x(hapd, sta, mgmt->u.auth.variable,
-				   len - IEEE80211_HDRLEN -
-				   sizeof(mgmt->u.auth),
-				   auth_alg, auth_transaction);
+		handle_auth_802_1x(hapd, sta, mgmt, len, auth_transaction);
 		return;
 #endif /* CONFIG_IEEE8021X_AUTH */
 #ifdef CONFIG_ENC_ASSOC
@@ -4739,6 +6083,22 @@ static void handle_auth(struct hostapd_data *hapd,
 				 status_code);
 		return;
 #endif /* CONFIG_PASN */
+	}
+
+	if (hapd->conf->security_profiles) {
+		struct ieee802_11_elems elems;
+		size_t auth_var_len = len - IEEE80211_HDRLEN -
+			sizeof(mgmt->u.auth);
+
+		if (ieee802_11_parse_elems(mgmt->u.auth.variable, auth_var_len,
+					   &elems, 1) == ParseFailed) {
+			wpa_printf(MSG_DEBUG, "Failed to parse elements in %s",
+				   __func__);
+			goto fail;
+		}
+		if (validate_security_profile(hapd, sta, false, &elems,
+					      "Other auth_alg", NULL))
+			goto fail;
 	}
 
  fail:
@@ -4817,6 +6177,67 @@ static u32 hostapd_get_aid_word(struct hostapd_data *hapd,
 
 	return hapd->sta_aid[i];
 }
+
+
+#ifdef CONFIG_IEEE80211BE
+static int hostapd_get_wds_mld_ifname_id(struct hostapd_data *hapd,
+					 struct sta_info *sta)
+{
+	struct hostapd_mld *mld = hapd->mld;
+	struct hostapd_data *link_bss;
+	struct sta_info *link_sta;
+	int i, j = 32, ifname_id;
+
+	if (sta->wds_ifname_id > 0) {
+		wpa_printf(MSG_DEBUG, "  old WDS ifname_id %d",
+			   sta->wds_ifname_id);
+		return 0;
+	}
+
+	if (!mld) {
+		wpa_printf(MSG_ERROR,
+			   "MLD structure not available for WDS ifname_id allocation");
+		return -1;
+	}
+
+	for_each_mld_link(link_bss, hapd) {
+		link_sta = ap_get_sta(link_bss, sta->addr);
+		if (link_sta && link_sta != sta &&
+		    link_sta->wds_ifname_id > 0) {
+			sta->wds_ifname_id = link_sta->wds_ifname_id;
+			wpa_printf(MSG_DEBUG,
+				   "  reusing WDS ifname_id %d from another link",
+				   sta->wds_ifname_id);
+			return 0;
+		}
+	}
+
+	for (i = 0; i < AID_WORDS; i++) {
+		if (mld->wds_ifname_id[i] == (u32) -1)
+			continue;
+
+		for (j = 0; j < 32; j++) {
+			if (!(mld->wds_ifname_id[i] & BIT(j)))
+				break;
+		}
+
+		if (j < 32)
+			break;
+	}
+
+	if (i == AID_WORDS)
+		return -1;
+
+	ifname_id = i * 32 + j + 1;
+	if (ifname_id > 2007)
+		return -1;
+
+	sta->wds_ifname_id = ifname_id;
+	mld->wds_ifname_id[i] |= BIT(j);
+	wpa_printf(MSG_DEBUG, "  new WDS ifname_id %d", sta->wds_ifname_id);
+	return 0;
+}
+#endif /* CONFIG_IEEE80211BE */
 
 
 int hostapd_get_aid(struct hostapd_data *hapd, struct sta_info *sta)
@@ -5087,6 +6508,8 @@ static u16 owe_process_assoc_req(struct hostapd_data *hapd,
 		return WLAN_STATUS_FINITE_CYCLIC_GROUP_NOT_SUPPORTED;
 	sta->owe_group = group;
 
+	wpa_hexdump(MSG_DEBUG, "OWE: Peer ECDH public key",
+		    owe_dh + 2, owe_dh_len - 2);
 	secret = crypto_ecdh_set_peerkey(sta->owe_ecdh, 0, owe_dh + 2,
 					 owe_dh_len - 2);
 	secret = wpabuf_zeropad(secret, prime_len);
@@ -5094,7 +6517,7 @@ static u16 owe_process_assoc_req(struct hostapd_data *hapd,
 		wpa_printf(MSG_DEBUG, "OWE: Invalid peer DH public key");
 		return WLAN_STATUS_UNSPECIFIED_FAILURE;
 	}
-	wpa_hexdump_buf_key(MSG_DEBUG, "OWE: DH shared secret", secret);
+	wpa_hexdump_buf_key(MSG_DEBUG, "OWE: ECDH shared secret", secret);
 
 	/* prk = HKDF-extract(C | A | group, z) */
 
@@ -5268,7 +6691,7 @@ u16 owe_process_rsn_ie(struct hostapd_data *hapd,
 	res = wpa_validate_wpa_ie(hapd->wpa_auth, sta->wpa_sm,
 				  hapd->iface->freq, rsn_ie, rsn_ie_len,
 				  NULL, 0, NULL, 0, owe_dh, owe_dh_len, NULL,
-				  ap_sta_is_mld(hapd, sta));
+				  ap_sta_is_mld(hapd, sta), NULL);
 	status = wpa_res_to_status_code(res);
 	if (status != WLAN_STATUS_SUCCESS)
 		goto end;
@@ -5422,6 +6845,7 @@ static int __check_assoc_ies(struct hostapd_data *hapd, struct sta_info *sta,
 	const u8 *wpa_ie;
 	size_t wpa_ie_len;
 	const u8 *p2p_dev_addr = NULL;
+	const struct security_profile_entry *matched_profile = NULL;
 #ifdef CONFIG_PMKSA_PRIVACY
 	bool derive_next_pmkid = true;
 #endif /* CONFIG_PMKSA_PRIVACY */
@@ -5587,7 +7011,7 @@ static int __check_assoc_ies(struct hostapd_data *hapd, struct sta_info *sta,
 #endif /* CONFIG_P2P */
 
 #ifdef CONFIG_IEEE8021X_AUTH
-	/* Per IEEE 802.11bi/D4.0, 12.16.6 ((Re)Association Request/Response
+	/* Per IEEE Std 802.11bi-2026, 12.16.6 ((Re)Association Request/Response
 	 * frame encryption), if IEEE 802.1X is used and FT protocol is not
 	 * used, the EPP non-AP STA shall include a MIC element in the
 	 * (Re)Association Request frame.
@@ -5604,6 +7028,7 @@ static int __check_assoc_ies(struct hostapd_data *hapd, struct sta_info *sta,
 		u8 mic_len, data_buf[(255 + 2) * 2], mic[WPA_1X_MAX_MIC_LEN];
 		const u8 *aa = hapd->own_addr;
 		size_t data_len = 0;
+		enum rsn_hash_alg hash_alg = RSN_HASH_NOT_SPECIFIED;
 		int ret;
 
 		if (!elems->mic) {
@@ -5612,7 +7037,14 @@ static int __check_assoc_ies(struct hostapd_data *hapd, struct sta_info *sta,
 			goto out;
 		}
 
-		if (wpa_key_mgmt_sha384(sta->eap_auth_data.akm))
+#ifdef CONFIG_PQC
+		if (wpa_key_mgmt_pqc(sta->eap_auth_data.akm))
+			hash_alg = sta->eap_auth_data.pqc_profile->hash;
+#endif /* CONFIG_PQC */
+		if (hash_alg == RSN_HASH_SHA512)
+			mic_len = SHA512_MAC_LEN / 2;
+		else if (hash_alg == RSN_HASH_SHA384 ||
+			 wpa_key_mgmt_sha384(sta->eap_auth_data.akm))
 			mic_len = SHA384_MAC_LEN / 2;
 		else
 			mic_len = SHA256_MAC_LEN / 2;
@@ -5629,6 +7061,20 @@ static int __check_assoc_ies(struct hostapd_data *hapd, struct sta_info *sta,
 			aa = hapd->mld->mld_addr;
 #endif /* CONFIG_IEEE80211BE */
 
+		if (hapd->conf->security_profiles) {
+			resp = validate_security_profile(
+				hapd, sta, true, elems,
+				type == LINK_PARSE_REASSOC ?
+				"Reassoc" : "Assoc", &matched_profile);
+			if (resp != WLAN_STATUS_SUCCESS) {
+				resp = WLAN_STATUS_REJECTED_INVALID_SECURITY_PROFILE;
+				goto out;
+			}
+			wpa_printf(MSG_DEBUG,
+				   "(Re)Association Request frame Security Profile validated for "
+				   MACSTR, MAC2STR(sta->addr));
+		}
+
 		os_memcpy(data_buf, elems->rsn_ie - 2, elems->rsn_ie_len + 2);
 		data_len += 2 + elems->rsn_ie_len;
 		os_memcpy(data_buf + data_len, elems->rsnxe - 2,
@@ -5637,6 +7083,7 @@ static int __check_assoc_ies(struct hostapd_data *hapd, struct sta_info *sta,
 
 		data = data_buf;
 		ret = wpa_auth_8021x_mic(sta->eap_auth_data.akm,
+					 hash_alg,
 					 sta->eap_auth_data.ptk.kck,
 					 sta->eap_auth_data.ptk.kck_len, aa,
 					 sta->addr, data, data_len,
@@ -5757,6 +7204,34 @@ static int __check_assoc_ies(struct hostapd_data *hapd, struct sta_info *sta,
 					       sta->sae_pw_id_counter);
 		wpa_auth_set_rsn_selection(sta->wpa_sm, elems->rsn_selection,
 					   elems->rsn_selection_len);
+
+		/*
+		 * Security profile validation for SAE and other non-802.1X
+		 * authentication methods. For 802.1X, this is done above in the
+		 * CONFIG_IEEE8021X_AUTH block. For SAE, the security profile
+		 * was validated during the authentication phase, but we need to
+		 * set get the matched profile here so that
+		 * wpa_validate_wpa_ie() uses the profile's pairwise cipher
+		 * (GCMP-256) instead of the AP's rsn_pairwise setting.
+		 */
+		if (hapd->conf->security_profiles && !matched_profile &&
+		    elems->security_profile) {
+			u16 sp_resp = validate_security_profile(
+				hapd, sta, true, elems,
+				type == LINK_PARSE_REASSOC ?
+				"Reassoc" : "Assoc", &matched_profile);
+
+			if (sp_resp != WLAN_STATUS_SUCCESS) {
+				resp = WLAN_STATUS_REJECTED_INVALID_SECURITY_PROFILE;
+				goto out;
+			}
+			wpa_printf(MSG_DEBUG,
+				   "Security Profile validated for "
+				   MACSTR
+				   " in (Re)Association Request frame",
+				   MAC2STR(sta->addr));
+		}
+
 		res = wpa_validate_wpa_ie(hapd->wpa_auth, sta->wpa_sm,
 					  hapd->iface->freq,
 					  wpa_ie, wpa_ie_len,
@@ -5767,7 +7242,8 @@ static int __check_assoc_ies(struct hostapd_data *hapd, struct sta_info *sta,
 					  elems->mdie, elems->mdie_len,
 					  elems->owe_dh, elems->owe_dh_len,
 					  assoc_wpa_sm,
-					  ap_sta_is_mld(hapd, sta));
+					  ap_sta_is_mld(hapd, sta),
+					  matched_profile);
 		resp = wpa_res_to_status_code(res);
 		if (resp != WLAN_STATUS_SUCCESS)
 			goto out;
@@ -5783,10 +7259,10 @@ static int __check_assoc_ies(struct hostapd_data *hapd, struct sta_info *sta,
 			sta->flags &= ~WLAN_STA_SPP_AMSDU;
 
 #ifdef CONFIG_PMKSA_PRIVACY
-	/* Per IEEE 802.11bi/D4.0, 12.16.7 (PMKSA caching privacy), when both
-	 * the AP and non-AP STA support PMKSA caching privacy, the non-AP STA
-	 * shall include a Nonce element in the (Re)Association Request frame.
-	 * Skip Nonce element processing for partner AP MLD links. */
+	/* Per IEEE Std 802.11bi-2026, 12.16.7 (PMKSA caching privacy), when
+	 * both the AP and non-AP STA support PMKSA caching privacy, the non-AP
+	 * STA shall include a Nonce element in the (Re)Association Request
+	 * frame. Skip Nonce element processing for partner AP MLD links. */
 #ifdef CONFIG_IEEE80211BE
 	if (ap_sta_is_mld(hapd, sta) &&
 	    hapd->mld_link_id != sta->mld_assoc_link_id)
@@ -5922,20 +7398,26 @@ skip_pmkid_update:
 		if (hapd->conf->sae_pwe == SAE_PWE_BOTH &&
 		    sta->auth_alg == WLAN_AUTH_SAE &&
 		    sta->sae && !sta->sae->h2e &&
+		    (hapd->conf->rsnxe_capab_mask &
+		     BIT_ULL(WLAN_RSNX_CAPAB_SAE_H2E)) &&
 		    ieee802_11_rsnx_capab_len(elems->rsnxe, elems->rsnxe_len,
 					      WLAN_RSNX_CAPAB_SAE_H2E)) {
-			wpa_printf(MSG_INFO, "SAE: " MACSTR
-				   " indicates support for SAE H2E, but did not use it",
-				   MAC2STR(sta->addr));
-			resp = WLAN_STATUS_UNSPECIFIED_FAILURE;
-			goto out;
+			if (hapd->conf->sae_accept_h2e_without_use) {
+				wpa_printf(MSG_INFO, "SAE: " MACSTR
+					   " indicates support for SAE H2E, but did not use it - accepting due to sae_accept_h2e_without_use",
+					   MAC2STR(sta->addr));
+			} else {
+				wpa_printf(MSG_INFO, "SAE: " MACSTR
+					   " indicates support for SAE H2E, but did not use it",
+					   MAC2STR(sta->addr));
+				resp = WLAN_STATUS_UNSPECIFIED_FAILURE;
+				goto out;
+			}
 		}
 #endif /* CONFIG_SAE */
 
 #ifdef CONFIG_OWE
-		if (((hapd->conf->wpa_key_mgmt |
-		      hapd->conf->rsn_override_key_mgmt |
-		      hapd->conf->rsn_override_key_mgmt_2) &
+		if (((hostapd_config_all_key_mgmt(hapd->conf)) &
 		     WPA_KEY_MGMT_OWE) &&
 		    wpa_auth_sta_key_mgmt(sta->wpa_sm) == WPA_KEY_MGMT_OWE &&
 		    elems->owe_dh) {
@@ -6142,6 +7624,7 @@ out:
 		struct wpa_state_machine *sm = sta->wpa_sm;
 
 #ifdef CONFIG_IEEE80211BE
+		clear_wpa_sm_for_each_partner_link(hapd, sta);
 		clear_wpa_sm_for_all_sta(hapd, sm);
 #endif /* CONFIG_IEEE80211BE */
 
@@ -6164,6 +7647,9 @@ out:
 #endif /* CONFIG_IEEE80211BE */
 		}
 	}
+
+	if (resp == WLAN_STATUS_SUCCESS && matched_profile)
+		wpa_auth_set_security_profile(sta->wpa_sm, matched_profile);
 
 	return resp;
 }
@@ -6711,13 +8197,13 @@ static u16 send_assoc_resp(struct hostapd_data *hapd, struct sta_info *sta,
 			   int omit_rsnxe)
 {
 	int send_len;
-	u8 *buf;
+	u8 *buf, *end;
 	size_t buflen;
 	struct ieee80211_mgmt *reply;
 	u8 *p;
 	u16 res = WLAN_STATUS_SUCCESS;
 
-	buflen = sizeof(struct ieee80211_mgmt) + 1024;
+	buflen = sizeof(struct ieee80211_mgmt) + 1224;
 #ifdef CONFIG_FILS
 	if (sta && sta->fils_hlp_resp)
 		buflen += wpabuf_len(sta->fils_hlp_resp);
@@ -6725,7 +8211,8 @@ static u16 send_assoc_resp(struct hostapd_data *hapd, struct sta_info *sta,
 		buflen += 150;
 #endif /* CONFIG_FILS */
 #ifdef CONFIG_OWE
-	if (sta && (hapd->conf->wpa_key_mgmt & WPA_KEY_MGMT_OWE))
+	if (sta &&
+	    ((hostapd_config_all_key_mgmt(hapd->conf)) & WPA_KEY_MGMT_OWE))
 		buflen += 150;
 #endif /* CONFIG_OWE */
 #ifdef CONFIG_DPP2
@@ -6738,8 +8225,11 @@ static u16 send_assoc_resp(struct hostapd_data *hapd, struct sta_info *sta,
 		buflen += 3 + sizeof(struct ieee80211_eht_operation);
 		if (hapd->iconf->punct_bitmap)
 			buflen += EHT_OPER_DISABLED_SUBCHAN_BITMAP_SIZE;
-		if (ap_sta_is_mld(hapd, sta))
+		if (ap_sta_is_mld(hapd, sta)) {
 			buflen += hostapd_eid_eht_ml_tid_to_link_map_len(hapd);
+			buflen += hostapd_eid_eht_basic_ml_len(hapd, sta,
+							       false, true);
+		}
 	}
 #endif /* CONFIG_IEEE80211BE */
 #ifdef CONFIG_IEEE80211BN
@@ -6749,11 +8239,15 @@ static u16 send_assoc_resp(struct hostapd_data *hapd, struct sta_info *sta,
 	}
 #endif /* CONFIG_IEEE80211BN */
 
+	if (hapd->conf->security_profiles)
+		buflen += hostapd_security_profile_len(hapd);
+
 	buf = os_zalloc(buflen);
 	if (!buf) {
 		res = WLAN_STATUS_UNSPECIFIED_FAILURE;
 		goto done;
 	}
+	end = buf + buflen;
 	reply = (struct ieee80211_mgmt *) buf;
 	reply->frame_control =
 		IEEE80211_FC(WLAN_FC_TYPE_MGMT,
@@ -6778,24 +8272,35 @@ static u16 send_assoc_resp(struct hostapd_data *hapd, struct sta_info *sta,
 	p = hostapd_eid_ext_supp_rates(hapd, p);
 
 	/* Radio measurement capabilities */
-	p = hostapd_eid_rm_enabled_capab(hapd, p, buf + buflen - p);
+	p = hostapd_eid_rm_enabled_capab(hapd, p, end - p);
 
 #ifdef CONFIG_MBO
 	if (status_code == WLAN_STATUS_DENIED_POOR_CHANNEL_CONDITIONS &&
 	    rssi != 0) {
 		int delta = hapd->iconf->rssi_reject_assoc_rssi - rssi;
 
-		p = hostapd_eid_mbo_rssi_assoc_rej(hapd, p, buf + buflen - p,
-						   delta);
+		p = hostapd_eid_mbo_rssi_assoc_rej(hapd, p, end - p, delta);
 	}
 #endif /* CONFIG_MBO */
 
 #ifdef CONFIG_IEEE80211R_AP
 	if (sta && status_code == WLAN_STATUS_SUCCESS) {
+		size_t left = end - p;
+
+		/* Try to minimize risk of running out of room for additional
+		 * elements after the FT related ones. */
+		if (left < 200) {
+			wpa_printf(MSG_DEBUG,
+				   "FT: Not enough room for (Re)Association Response frame elements");
+			res = WLAN_STATUS_UNSPECIFIED_FAILURE;
+			goto done;
+		}
+		left -= 200;
+
 		/* IEEE 802.11r: Mobility Domain Information, Fast BSS
 		 * Transition Information, RSN, [RIC Response] */
 		p = wpa_sm_write_assoc_resp_ies(sta->wpa_sm, p,
-						buf + buflen - p,
+						left,
 						sta->auth_alg, ies, ies_len,
 						omit_rsnxe, reassoc,
 						sta->vlan_id);
@@ -6812,22 +8317,17 @@ static u16 send_assoc_resp(struct hostapd_data *hapd, struct sta_info *sta,
 	    (sta->auth_alg == WLAN_AUTH_FILS_SK ||
 	     sta->auth_alg == WLAN_AUTH_FILS_SK_PFS ||
 	     sta->auth_alg == WLAN_AUTH_FILS_PK))
-		p = wpa_auth_write_assoc_resp_fils(sta->wpa_sm, p,
-						   buf + buflen - p);
+		p = wpa_auth_write_assoc_resp_fils(sta->wpa_sm, p, end - p);
 #endif /* CONFIG_FILS */
 
 #ifdef CONFIG_OWE
 	if (sta && status_code == WLAN_STATUS_SUCCESS &&
-	    ((hapd->conf->wpa_key_mgmt |
-	      hapd->conf->rsn_override_key_mgmt |
-	      hapd->conf->rsn_override_key_mgmt_2) &
-	     WPA_KEY_MGMT_OWE))
-		p = wpa_auth_write_assoc_resp_owe(sta->wpa_sm, p,
-						  buf + buflen - p);
+	    ((hostapd_config_all_key_mgmt(hapd->conf)) & WPA_KEY_MGMT_OWE))
+		p = wpa_auth_write_assoc_resp_owe(sta->wpa_sm, p, end - p);
 #endif /* CONFIG_OWE */
 
 	if (sta && status_code == WLAN_STATUS_ASSOC_REJECTED_TEMPORARILY)
-		p = hostapd_eid_assoc_comeback_time(hapd, sta, p);
+		p = hostapd_eid_assoc_comeback_time(hapd, sta, p, end);
 
 	p = hostapd_eid_ht_capabilities(hapd, p);
 	p = hostapd_eid_ht_operation(hapd, p);
@@ -6883,8 +8383,7 @@ static u16 send_assoc_resp(struct hostapd_data *hapd, struct sta_info *sta,
 
 #ifdef CONFIG_TESTING_OPTIONS
 	if (hapd->conf->rsnxe_override_ft &&
-	    buf + buflen - p >=
-	    (long int) wpabuf_len(hapd->conf->rsnxe_override_ft) &&
+	    end - p >= (long int) wpabuf_len(hapd->conf->rsnxe_override_ft) &&
 	    sta && sta->auth_alg == WLAN_AUTH_FT) {
 		wpa_printf(MSG_DEBUG, "TESTING: RSNXE FT override");
 		os_memcpy(p, wpabuf_head(hapd->conf->rsnxe_override_ft),
@@ -6894,7 +8393,8 @@ static u16 send_assoc_resp(struct hostapd_data *hapd, struct sta_info *sta,
 	}
 #endif /* CONFIG_TESTING_OPTIONS */
 	if (!omit_rsnxe)
-		p = hostapd_eid_rsnxe(hapd, p, buf + buflen - p);
+		p = hostapd_eid_rsnxe(hapd, p, end - p,
+				      hapd->conf->rsnxe_capab_mask);
 #ifdef CONFIG_TESTING_OPTIONS
 rsnxe_done:
 #endif /* CONFIG_TESTING_OPTIONS */
@@ -6918,8 +8418,7 @@ rsnxe_done:
 #endif /* CONFIG_IEEE80211BN */
 
 #ifdef CONFIG_OWE
-	if (((hapd->conf->wpa_key_mgmt | hapd->conf->rsn_override_key_mgmt |
-	      hapd->conf->rsn_override_key_mgmt_2) & WPA_KEY_MGMT_OWE) &&
+	if (((hostapd_config_all_key_mgmt(hapd->conf)) & WPA_KEY_MGMT_OWE) &&
 	    sta && sta->owe_ecdh && status_code == WLAN_STATUS_SUCCESS &&
 	    wpa_auth_sta_key_mgmt(sta->wpa_sm) == WPA_KEY_MGMT_OWE &&
 	    !wpa_auth_sta_get_pmksa(sta->wpa_sm)) {
@@ -6948,6 +8447,8 @@ rsnxe_done:
 	     sta->auth_alg == WLAN_AUTH_802_1X) &&
 	    wpa_auth_ap_sta_support_assoc_enc(sta->wpa_sm) &&
 	    status_code == WLAN_STATUS_SUCCESS) {
+		int left;
+
 		/* Ensure GMK/Counter are initialized before the Key Delivery
 		 * element is built. For auth-frame STAs the normal 4-way
 		 * handshake path (SM_STATE AUTHENTICATION2) is skipped, so
@@ -7025,9 +8526,22 @@ rsnxe_done:
 #endif /* CONFIG_SAE */
 #endif /* CONFIG_PMKSA_PRIVACY */
 
-		p = wpa_auth_write_assoc_resp_eppke(sta->wpa_sm, p,
-						    buf + buflen - p,
+		left = end - p - hostapd_security_profile_len(hapd);
+		if (left <= 0) {
+			wpa_printf(MSG_ERROR,
+				   "EPP: No room for EPPKE/security profile in assoc resp");
+			res = WLAN_STATUS_UNSPECIFIED_FAILURE;
+			goto done;
+		}
+		p = wpa_auth_write_assoc_resp_eppke(sta->wpa_sm, p, left,
 						    ap_sta_is_mld(hapd, sta));
+		if (!p) {
+			res = WLAN_STATUS_UNSPECIFIED_FAILURE;
+			goto done;
+		}
+
+		if (hapd->conf->security_profiles)
+			p = hostapd_eid_security_profile(hapd, p);
 	}
 #endif /* CONFIG_ENC_ASSOC */
 
@@ -7063,7 +8577,7 @@ rsnxe_done:
 #endif /* CONFIG_WPS */
 
 	if (sta && (sta->flags & WLAN_STA_MULTI_AP))
-		p = hostapd_eid_multi_ap(hapd, p, buf + buflen - p);
+		p = hostapd_eid_multi_ap(hapd, p, end - p);
 
 #ifdef CONFIG_P2P
 	if (sta && sta->p2p_ie && hapd->p2p_group) {
@@ -7095,12 +8609,11 @@ rsnxe_done:
 		p = hostapd_eid_p2p_manage(hapd, p);
 #endif /* CONFIG_P2P_MANAGER */
 
-	p = hostapd_eid_mbo(hapd, p, buf + buflen - p);
+	p = hostapd_eid_mbo(hapd, p, end - p);
 	p = hostapd_eid_wfa_capab(hapd, sta, p);
 
 	if (hapd->conf->assocresp_elements &&
-	    (size_t) (buf + buflen - p) >=
-	    wpabuf_len(hapd->conf->assocresp_elements)) {
+	    (size_t) (end - p) >= wpabuf_len(hapd->conf->assocresp_elements)) {
 		os_memcpy(p, wpabuf_head(hapd->conf->assocresp_elements),
 			  wpabuf_len(hapd->conf->assocresp_elements));
 		p += wpabuf_len(hapd->conf->assocresp_elements);
@@ -7319,6 +8832,7 @@ static void handle_assoc(struct hostapd_data *hapd,
 	int omit_rsnxe = 0;
 	bool set_beacon = false;
 	bool mld_addrs_not_translated = false;
+	bool epp_sta = false;
 
 	if (len < IEEE80211_HDRLEN + (reassoc ? sizeof(mgmt->u.reassoc_req) :
 				      sizeof(mgmt->u.assoc_req))) {
@@ -7483,6 +8997,13 @@ static void handle_assoc(struct hostapd_data *hapd,
 			return;
 		}
 	}
+
+#ifdef CONFIG_ENC_ASSOC
+	epp_sta = sta->epp_sta;
+#endif /* CONFIG_ENC_ASSOC */
+
+	wpabuf_free(sta->unacked_assoc_resp);
+	sta->unacked_assoc_resp = NULL;
 
 	if ((fc & WLAN_FC_RETRY) &&
 	    sta->last_seq_ctrl != WLAN_INVALID_MGMT_SEQ &&
@@ -7765,11 +9286,16 @@ static void handle_assoc(struct hostapd_data *hapd,
 
 	/*
 	 * Remove the station in case transmission of a success response fails
-	 * (the STA was added associated to the driver) or if the station was
-	 * previously added unassociated.
+	 * (the STA was added associated to the driver) or if a non-EPP station
+	 * was previously added unassociated. For an EPP non-AP STA, defer the
+	 * cleanup until reception of a (Re)Association Response frame TX
+	 * callback to ensure that the STA context and its associated pairwise
+	 * keys are available until transmission of the encrypted
+	 * (Re)Association Response frame carrying a failure status is complete.
 	 */
 	if (sta && ((reply_res != WLAN_STATUS_SUCCESS &&
-		     resp == WLAN_STATUS_SUCCESS) || sta->added_unassoc)) {
+		     resp == WLAN_STATUS_SUCCESS) ||
+		    (sta->added_unassoc && !epp_sta))) {
 		hostapd_drv_sta_remove(hapd, sta->addr);
 		sta->added_unassoc = 0;
 	}
@@ -8204,7 +9730,7 @@ static int handle_action(struct hostapd_data *hapd,
 #endif /* CONFIG_DPP */
 #ifdef CONFIG_NAN_USD
 		if (mgmt->u.action.category == WLAN_ACTION_PUBLIC &&
-		    len >= IEEE80211_HDRLEN + 5 &&
+		    len >= IEEE80211_HDRLEN + 6 &&
 		    mgmt->u.action.u.vs_public_action.action ==
 		    WLAN_PA_VENDOR_SPECIFIC &&
 		    WPA_GET_BE24(mgmt->u.action.u.vs_public_action.oui) ==
@@ -8472,6 +9998,19 @@ static void handle_auth_cb(struct hostapd_data *hapd,
 	auth_alg = le_to_host16(mgmt->u.auth.auth_alg);
 	auth_transaction = le_to_host16(mgmt->u.auth.auth_transaction);
 	status_code = le_to_host16(mgmt->u.auth.status_code);
+	wpa_printf(MSG_DEBUG,
+		   "TX status for " MACSTR
+		   " auth_alg=%d auth_transaction=%d status_code=%d ack=%d",
+		   MAC2STR(mgmt->da), auth_alg, auth_transaction, status_code,
+		   ok);
+
+	if (status_code != sta->last_tx_auth_status) {
+		wpa_printf(MSG_DEBUG,
+			   "%s: Discard TX status since the status code in it (%d) does not match last transmitted status code (%d) for "
+			   MACSTR, __func__, status_code,
+			   sta->last_tx_auth_status, MAC2STR(sta->addr));
+		return;
+	}
 
 	if (!ok) {
 		hostapd_logger(hapd, mgmt->da, HOSTAPD_MODULE_IEEE80211,
@@ -8631,6 +10170,7 @@ static void handle_assoc_cb(struct hostapd_data *hapd,
 	u16 status;
 	struct sta_info *sta;
 	int new_assoc = 1;
+	bool epp_sta = false;
 
 	sta = ap_get_sta(hapd, mgmt->da);
 	if (!sta) {
@@ -8638,6 +10178,10 @@ static void handle_assoc_cb(struct hostapd_data *hapd,
 			   MAC2STR(mgmt->da));
 		return;
 	}
+
+#ifdef CONFIG_ENC_ASSOC
+	epp_sta = sta->epp_sta;
+#endif /* CONFIG_ENC_ASSOC */
 
 #ifdef CONFIG_IEEE80211BE
 	if (ap_sta_is_mld(hapd, sta) &&
@@ -8664,20 +10208,42 @@ static void handle_assoc_cb(struct hostapd_data *hapd,
 	else
 		status = le_to_host16(mgmt->u.assoc_resp.status_code);
 
+	wpabuf_free(sta->unacked_assoc_resp);
+	sta->unacked_assoc_resp = NULL;
+
 	if (!ok) {
 		hostapd_logger(hapd, mgmt->da, HOSTAPD_MODULE_IEEE80211,
 			       HOSTAPD_LEVEL_DEBUG,
 			       "did not acknowledge association response");
 		sta->flags &= ~WLAN_STA_ASSOC_REQ_OK;
-		/* The STA is added only in case of SUCCESS */
-		if (status == WLAN_STATUS_SUCCESS)
+		/*
+		 * The STA may well have received the frame and only its ACK
+		 * got lost: keep the frame, so that a Class 3 frame from the
+		 * STA can complete the association.
+		 */
+		if (status == WLAN_STATUS_SUCCESS && !epp_sta &&
+		    !ap_sta_is_mld(hapd, sta))
+			sta->unacked_assoc_resp = wpabuf_alloc_copy(mgmt, len);
+		/*
+		 * A non-EPP STA is added to the driver only for a successful
+		 * association. For EPP stations, the driver may retain the STA
+		 * context even for association failures until the
+		 * (Re)Association Response frame TX callback is received.
+		 * Remove the driver STA entry once the callback is received
+		 */
+		if (status == WLAN_STATUS_SUCCESS || epp_sta)
 			hostapd_drv_sta_remove(hapd, sta->addr);
 
 		goto handle_ml;
 	}
 
-	if (status != WLAN_STATUS_SUCCESS)
+	if (status != WLAN_STATUS_SUCCESS) {
+		if (epp_sta) {
+			hostapd_drv_sta_remove(hapd, sta->addr);
+			sta->added_unassoc = 0;
+		}
 		goto handle_ml;
+	}
 
 	/* Stop previous accounting session, if one is started, and allocate
 	 * new session id for the new session. */
@@ -8787,6 +10353,7 @@ update_pmksa_entry:
 			pmksa_cache_from_eapol_data(next, sta->eapol_sm);
 			pmksa_cache_free_entry(t_pmksa, entry);
 			pmksa_cache_auth_add_entry(pmksa, next);
+			wpa_auth_sm_set_pmksa_epp(sta->wpa_sm, next);
 		}
 	}
 skip_update:
@@ -8814,6 +10381,16 @@ skip_update:
 			   MAC2STR(sta->addr));
 		sta->pending_wds_enable = 0;
 		sta->flags |= WLAN_STA_WDS;
+#ifdef CONFIG_IEEE80211BE
+		if (hapd->conf->mld_ap &&
+		    hostapd_get_wds_mld_ifname_id(hapd, sta) < 0) {
+			wpa_printf(MSG_DEBUG,
+				   "No room for WDS ifname_id to enable 4-address WDS mode for STA "
+				   MACSTR, MAC2STR(sta->addr));
+			sta->flags &= ~WLAN_STA_WDS;
+			return;
+		}
+#endif /* CONFIG_IEEE80211BE */
 	}
 
 	/* WPS not supported on backhaul BSS. Disable 4addr mode on fronthaul */
@@ -8824,12 +10401,18 @@ skip_update:
 	     !(sta->flags & WLAN_STA_WPS))) {
 		int ret;
 		char ifname_wds[IFNAMSIZ + 1];
+		int ifname_id = sta->aid;
+
+#ifdef CONFIG_IEEE80211BE
+		if (hapd->conf->mld_ap && (sta->flags & WLAN_STA_WDS))
+			ifname_id = sta->wds_ifname_id;
+#endif /* CONFIG_IEEE80211BE */
 
 		wpa_printf(MSG_DEBUG, "Reenable 4-address WDS mode for STA "
-			   MACSTR " (aid %u)",
-			   MAC2STR(sta->addr), sta->aid);
+			   MACSTR " (ifname_id %u)",
+			   MAC2STR(sta->addr), ifname_id);
 		ret = hostapd_set_wds_sta(hapd, ifname_wds, sta->addr,
-					  sta->aid, 1);
+					  ifname_id, 1);
 		if (!ret)
 			hostapd_set_wds_encryption(hapd, sta, ifname_wds);
 	}
@@ -9192,8 +10775,22 @@ void ieee802_11_rx_from_unknown(struct hostapd_data *hapd, const u8 *src,
 	if (sta &&
 	    ((sta->flags & WLAN_STA_ASSOC) ||
 	     ((sta->flags & WLAN_STA_ASSOC_REQ_OK) && wds))) {
+		int ifname_id = sta->aid;
+
 		if (!hapd->conf->wds_sta)
 			return;
+
+#ifdef CONFIG_IEEE80211BE
+		if (hapd->conf->mld_ap && wds) {
+			if (hostapd_get_wds_mld_ifname_id(hapd, sta) < 0) {
+				wpa_printf(MSG_DEBUG,
+					   "No room for WDS ifname_id to enable 4-address WDS mode for STA "
+					   MACSTR, MAC2STR(sta->addr));
+				return;
+			}
+			ifname_id = sta->wds_ifname_id;
+		}
+#endif /* CONFIG_IEEE80211BE */
 
 		if ((sta->flags & (WLAN_STA_ASSOC | WLAN_STA_ASSOC_REQ_OK)) ==
 		    WLAN_STA_ASSOC_REQ_OK) {
@@ -9210,16 +10807,43 @@ void ieee802_11_rx_from_unknown(struct hostapd_data *hapd, const u8 *src,
 			char ifname_wds[IFNAMSIZ + 1];
 
 			wpa_printf(MSG_DEBUG, "Enable 4-address WDS mode for "
-				   "STA " MACSTR " (aid %u)",
-				   MAC2STR(sta->addr), sta->aid);
+				   "STA " MACSTR " (ifname_id %u)",
+				   MAC2STR(sta->addr), ifname_id);
 			sta->flags |= WLAN_STA_WDS;
 			ret = hostapd_set_wds_sta(hapd, ifname_wds,
-						  sta->addr, sta->aid, 1);
+						  sta->addr, ifname_id, 1);
 			if (!ret)
 				hostapd_set_wds_encryption(hapd, sta,
 							   ifname_wds);
 		}
 		return;
+	}
+
+	if (sta && sta->unacked_assoc_resp && (sta->flags & WLAN_STA_AUTH)) {
+		struct wpabuf *resp = sta->unacked_assoc_resp;
+		const struct ieee80211_mgmt *mgmt = wpabuf_head(resp);
+		u16 fc = le_to_host16(mgmt->frame_control);
+		bool reassoc = WLAN_FC_GET_STYPE(fc) ==
+			WLAN_FC_STYPE_REASSOC_RESP;
+
+		/*
+		 * A Class 3 frame from the STA acknowledges the (Re)Association
+		 * Response frame as well as an ACK frame would: neither is
+		 * protected. Complete the association.
+		 */
+		wpa_printf(MSG_DEBUG, "Class 3 frame from " MACSTR
+			   " after an unacknowledged (Re)Association Response frame - complete the association",
+			   MAC2STR(src));
+		sta->unacked_assoc_resp = NULL;
+		/* The missing ACK removed the STA from the driver. */
+		if (add_associated_sta(hapd, sta, reassoc) == 0) {
+			sta->flags |= WLAN_STA_ASSOC_REQ_OK;
+			handle_assoc_cb(hapd, mgmt, wpabuf_len(resp), reassoc,
+					1);
+			wpabuf_free(resp);
+			return;
+		}
+		wpabuf_free(resp);
 	}
 
 	wpa_printf(MSG_DEBUG, "Data/PS-poll frame from not associated STA "
@@ -9318,42 +10942,59 @@ u8 * hostapd_eid_txpower_envelope(struct hostapd_data *hapd, u8 *eid)
 	 */
 	if (is_6ghz_op_class(iconf->op_class)) {
 		enum max_tx_pwr_interpretation tx_pwr_intrpn;
+		int err;
+		int max_eirp_psd = REG_PSD_MAX_TXPOWER_FOR_DEFAULT_CLIENT * 2;
+		int max_eirp_power = iconf->reg_def_cli_eirp;
 
 		/* Same Maximum Transmit Power for all 20 MHz bands */
 		tx_pwr_count = 0;
 		tx_pwr_intrpn = REGULATORY_CLIENT_EIRP_PSD;
 
 		/* Default Transmit Power Envelope for Global Operating Class */
-		if (hapd->iconf->reg_def_cli_eirp_psd != -1)
-			tx_pwr = hapd->iconf->reg_def_cli_eirp_psd;
-		else
-			tx_pwr = REG_PSD_MAX_TXPOWER_FOR_DEFAULT_CLIENT * 2;
+		err = hostap_afc_get_chan_max_eirp_power(iface, true,
+							 &max_eirp_psd);
+		if (err < 0) {
+			if (hapd->iconf->reg_def_cli_eirp_psd != -1)
+				max_eirp_psd =
+					hapd->iconf->reg_def_cli_eirp_psd;
+			else
+				max_eirp_psd =
+					REG_PSD_MAX_TXPOWER_FOR_DEFAULT_CLIENT * 2;
+		}
 
 		eid = hostapd_add_tpe_info(eid, tx_pwr_count, tx_pwr_intrpn,
-					   REG_DEFAULT_CLIENT, tx_pwr);
+					   REG_DEFAULT_CLIENT, max_eirp_psd);
 
 		/* Indoor Access Point must include an additional TPE for
 		 * subordinate devices */
 		if (he_reg_is_indoor(iconf->he_6ghz_reg_pwr_type)) {
-			/* TODO: Extract PSD limits from channel data */
-			if (hapd->iconf->reg_sub_cli_eirp_psd != -1)
-				tx_pwr = hapd->iconf->reg_sub_cli_eirp_psd;
-			else
-				tx_pwr = REG_PSD_MAX_TXPOWER_FOR_SUBORDINATE_CLIENT * 2;
+			if (err < 0) {
+				/* non-AFC connection */
+				if (hapd->iconf->reg_sub_cli_eirp_psd != -1)
+					max_eirp_psd =
+						hapd->iconf->reg_sub_cli_eirp_psd;
+				else
+					max_eirp_psd =
+						REG_PSD_MAX_TXPOWER_FOR_SUBORDINATE_CLIENT * 2;
+			}
 			eid = hostapd_add_tpe_info(eid, tx_pwr_count,
 						   tx_pwr_intrpn,
 						   REG_SUBORDINATE_CLIENT,
-						   tx_pwr);
+						   max_eirp_psd);
 		}
 
-		if (iconf->reg_def_cli_eirp != -1 &&
-		    he_reg_is_sp(iconf->he_6ghz_reg_pwr_type))
-			eid = hostapd_add_tpe_info(
-				eid, tx_pwr_count, REGULATORY_CLIENT_EIRP,
-				REG_DEFAULT_CLIENT,
-				hapd->iconf->reg_def_cli_eirp);
+		if (hostap_afc_get_chan_max_eirp_power(iface, false,
+						       &max_eirp_power)) {
+			max_eirp_power = iconf->reg_def_cli_eirp;
+			if (max_eirp_power == -1 ||
+			    !he_reg_is_sp(iconf->he_6ghz_reg_pwr_type))
+				return eid;
+		}
 
-		return eid;
+		return hostapd_add_tpe_info(eid, tx_pwr_count,
+					    REGULATORY_CLIENT_EIRP,
+					    REG_DEFAULT_CLIENT,
+					    max_eirp_power);
 	}
 #endif /* CONFIG_IEEE80211AX */
 
@@ -9691,6 +11332,18 @@ struct mbssid_ie_profiles {
 	u8 end;
 };
 
+
+static u8 hostapd_rnr_mld_tbtt_info_len(struct hostapd_data *reporting_hapd,
+					struct hostapd_data *hapd)
+{
+	if (hostapd_is_uhr_enabled(reporting_hapd) &&
+	    hostapd_is_uhr_enabled(hapd))
+		return RNR_TBTT_INFO_MLD_ECU_LEN;
+
+	return RNR_TBTT_INFO_MLD_LEN;
+}
+
+
 static bool hostapd_skip_rnr(size_t i, struct mbssid_ie_profiles *skip_profiles,
 			     bool ap_mld, u8 tbtt_info_len, bool mld_update,
 			     struct hostapd_data *reporting_hapd,
@@ -9714,7 +11367,8 @@ static bool hostapd_skip_rnr(size_t i, struct mbssid_ie_profiles *skip_profiles,
 
 	/* No need to report if length is for MLD TBTT and the BSS is not
 	 * affiliated with an aP MLD. Normal TBTT will include this. */
-	if (tbtt_info_len == RNR_TBTT_INFO_MLD_LEN && !ap_mld)
+	if ((tbtt_info_len == RNR_TBTT_INFO_MLD_LEN ||
+	     tbtt_info_len == RNR_TBTT_INFO_MLD_ECU_LEN) && !ap_mld)
 		return true;
 
 #ifdef CONFIG_IEEE80211BE
@@ -9808,8 +11462,7 @@ hostapd_eid_rnr_iface_len(struct hostapd_data *hapd,
 	size_t total_len = 0, len = *current_len;
 	int total_tbtt_count = 0;
 	size_t i;
-	u8 tbtt_info_len = mld_update ? RNR_TBTT_INFO_MLD_LEN :
-		RNR_TBTT_INFO_LEN;
+	u8 tbtt_info_len = RNR_TBTT_INFO_LEN;
 	bool reporting_ap_mld = false;
 	bool have_pending_group;
 	u8 pending_op_class = 0, pending_channel = 0;
@@ -9817,6 +11470,9 @@ hostapd_eid_rnr_iface_len(struct hostapd_data *hapd,
 
 #ifdef CONFIG_IEEE80211BE
 	reporting_ap_mld = !!reporting_hapd->conf->mld_ap;
+	if (mld_update)
+		tbtt_info_len = hostapd_rnr_mld_tbtt_info_len(reporting_hapd,
+							      hapd);
 #endif /* CONFIG_IEEE80211BE */
 
 repeat_rnr_len:
@@ -9913,7 +11569,8 @@ repeat_rnr_len:
 	 */
 	if (!mld_update && tbtt_info_len == RNR_TBTT_INFO_LEN &&
 	    reporting_ap_mld) {
-		tbtt_info_len = RNR_TBTT_INFO_MLD_LEN;
+		tbtt_info_len = hostapd_rnr_mld_tbtt_info_len(reporting_hapd,
+							      hapd);
 		goto repeat_rnr_len;
 	}
 
@@ -10186,7 +11843,8 @@ static bool hostapd_eid_rnr_bss(struct hostapd_data *hapd,
 
 #ifdef CONFIG_IEEE80211BE
 	/* Include the MLD parameters only when TBTT length is for ML RNR */
-	if (ap_mld && tbtt_info_len == RNR_TBTT_INFO_MLD_LEN) {
+	if (ap_mld && (tbtt_info_len == RNR_TBTT_INFO_MLD_LEN ||
+		       tbtt_info_len == RNR_TBTT_INFO_MLD_ECU_LEN)) {
 		u8 param_ch = bss->eht_mld_bss_param_change;
 
 		/* If BSS is not a partner of the reporting_hapd or
@@ -10208,6 +11866,11 @@ static bool hostapd_eid_rnr_bss(struct hostapd_data *hapd,
 			*eid |= RNR_TBTT_INFO_MLD_PARAM2_LINK_DISABLED;
 #endif /* CONFIG_TESTING_OPTIONS */
 		eid++;
+
+		/* Currently hard-code Enhanced Critical Updates Information to
+		 * zero */
+		if (tbtt_info_len == RNR_TBTT_INFO_MLD_ECU_LEN)
+			*eid++ = 0;
 	}
 #endif /* CONFIG_IEEE80211BE */
 
@@ -10231,8 +11894,7 @@ static u8 * hostapd_eid_rnr_iface(struct hostapd_data *hapd,
 	u8 *eid_start = eid, *size_offset = (eid - len) + 1;
 	u8 *tbtt_count_pos = size_offset + 1;
 	u8 total_tbtt_count = 0;
-	u8 tbtt_info_len = mld_update ? RNR_TBTT_INFO_MLD_LEN :
-		RNR_TBTT_INFO_LEN;
+	u8 tbtt_info_len = RNR_TBTT_INFO_LEN;
 	bool reporting_ap_mld = false;
 	bool have_pending_group;
 	u8 pending_op_class = 0, pending_channel = 0;
@@ -10243,6 +11905,9 @@ static u8 * hostapd_eid_rnr_iface(struct hostapd_data *hapd,
 
 #ifdef CONFIG_IEEE80211BE
 	reporting_ap_mld = !!reporting_hapd->conf->mld_ap;
+	if (mld_update)
+		tbtt_info_len = hostapd_rnr_mld_tbtt_info_len(reporting_hapd,
+							      hapd);
 #endif /* CONFIG_IEEE80211BE */
 
 repeat_rnr:
@@ -10339,7 +12004,8 @@ repeat_rnr:
 	 */
 	if (!mld_update && tbtt_info_len == RNR_TBTT_INFO_LEN &&
 	    reporting_ap_mld) {
-		tbtt_info_len = RNR_TBTT_INFO_MLD_LEN;
+		tbtt_info_len = hostapd_rnr_mld_tbtt_info_len(reporting_hapd,
+							      hapd);
 		goto repeat_rnr;
 	}
 

@@ -95,7 +95,8 @@ int wpa_eapol_key_send(struct wpa_sm *sm, struct wpa_ptk *ptk,
 		       u8 *msg, size_t msg_len, u8 *key_mic)
 {
 	int ret = -1;
-	size_t mic_len = wpa_mic_len(sm->key_mgmt, sm->pmk_len, sm->hash_alg);
+	size_t mic_len = wpa_mic_len(sm->key_mgmt, sm->pmk_len, sm->hash_alg,
+				     sm->pasn_group);
 
 	wpa_printf(MSG_DEBUG, "WPA: Send EAPOL-Key frame to " MACSTR
 		   " ver=%d mic_len=%d key_mgmt=0x%x",
@@ -125,7 +126,7 @@ int wpa_eapol_key_send(struct wpa_sm *sm, struct wpa_ptk *ptk,
 		if (key_mic &&
 		    wpa_eapol_key_mic(ptk->kck, ptk->kck_len, sm->key_mgmt,
 				      sm->hash_alg, ver, msg, msg_len,
-				      key_mic)) {
+				      key_mic, sm->pasn_group)) {
 			wpa_msg(sm->ctx->msg_ctx, MSG_ERROR,
 				"WPA: Failed to generate EAPOL-Key version %d key_mgmt 0x%x MIC",
 				ver, sm->key_mgmt);
@@ -251,7 +252,8 @@ void wpa_sm_key_request(struct wpa_sm *sm, int error, int pairwise)
 	else
 		ver = WPA_KEY_INFO_TYPE_HMAC_MD5_RC4;
 
-	mic_len = wpa_mic_len(sm->key_mgmt, sm->pmk_len, sm->hash_alg);
+	mic_len = wpa_mic_len(sm->key_mgmt, sm->pmk_len, sm->hash_alg,
+			      sm->pasn_group);
 	hdrlen = sizeof(*reply) + mic_len + 2;
 	rbuf = wpa_sm_alloc_eapol(sm, IEEE802_1X_TYPE_EAPOL_KEY, NULL,
 				  hdrlen, &rlen, (void *) &reply);
@@ -367,6 +369,15 @@ static int wpa_supplicant_get_pmk(struct wpa_sm *sm,
 			pmk_len = PMK_LEN_SUITE_B_192;
 		else
 			pmk_len = PMK_LEN;
+#ifdef CONFIG_PQC
+		if (wpa_key_mgmt_pqc(sm->key_mgmt) && sm->security_profile) {
+			const struct ieee80211_pqc_profile *c;
+
+			c = pqc_profile_get(sm->security_profile->number);
+			if (c)
+				pmk_len = wpa_hash_len(c->hash);
+		}
+#endif /* CONFIG_PQC */
 		res = eapol_sm_get_key(sm->eapol, sm->pmk, pmk_len);
 		if (res) {
 			if (pmk_len == PMK_LEN) {
@@ -407,7 +418,8 @@ static int wpa_supplicant_get_pmk(struct wpa_sm *sm,
 						     src_addr, sm->own_addr,
 						     sm->network_ctx,
 						     sm->key_mgmt,
-						     fils_cache_id, 0);
+						     fils_cache_id, 0,
+						     RSN_HASH_NOT_SPECIFIED);
 				if (!sm->cur_pmksa)
 					sm->cur_pmksa = sa;
 			}
@@ -416,6 +428,7 @@ static int wpa_supplicant_get_pmk(struct wpa_sm *sm,
 		if (res == 0) {
 			struct rsn_pmksa_cache_entry *sa = NULL;
 			const u8 *fils_cache_id = NULL;
+			enum rsn_hash_alg hash = sm->hash_alg;
 
 #ifdef CONFIG_FILS
 			if (sm->fils_cache_id_set)
@@ -429,22 +442,35 @@ static int wpa_supplicant_get_pmk(struct wpa_sm *sm,
 			if (sm->proto == WPA_PROTO_RSN &&
 			    !wpa_key_mgmt_suite_b(sm->key_mgmt) &&
 			    !wpa_key_mgmt_ft(sm->key_mgmt)) {
-				u16 auth_alg = 0;
-
-#ifdef CONFIG_IEEE8021X_AUTH
-				if (eapol_sm_get_eap_over_auth_frame(sm->eapol))
-					auth_alg = WLAN_AUTH_802_1X;
-#endif /* CONFIG_IEEE8021X_AUTH */
-
 				sa = pmksa_cache_add(sm->pmksa,
 						     sm->pmk, pmk_len, NULL,
 						     NULL, 0,
 						     src_addr, sm->own_addr,
 						     sm->network_ctx,
 						     sm->key_mgmt,
-						     fils_cache_id, auth_alg);
+						     fils_cache_id, 0, hash);
 			}
 			if (!sm->cur_pmksa && pmkid &&
+			    sm->disable_pmksa_caching &&
+			    sm->proto == WPA_PROTO_RSN &&
+			    !wpa_key_mgmt_suite_b(sm->key_mgmt) &&
+			    !wpa_key_mgmt_ft(sm->key_mgmt)) {
+				u8 new_pmkid[PMKID_LEN];
+
+				rsn_pmkid(sm->pmk, sm->pmk_len, src_addr,
+					  sm->own_addr, new_pmkid,
+					  sm->key_mgmt, hash);
+				if (os_memcmp_const(pmkid, new_pmkid,
+						    PMKID_LEN) != 0) {
+					wpa_msg(sm->ctx->msg_ctx, MSG_INFO,
+						"RSN: PMKID mismatch with PMKSA caching disabled");
+					return -1;
+				}
+
+				wpa_dbg(sm->ctx->msg_ctx, MSG_DEBUG,
+					"RSN: PMKID matches fresh PMK with PMKSA caching disabled");
+				abort_cached = 0;
+			} else if (!sm->cur_pmksa && pmkid &&
 			    pmksa_cache_get(sm->pmksa, src_addr, sm->own_addr,
 					    pmkid, NULL, 0)) {
 				wpa_dbg(sm->ctx->msg_ctx, MSG_DEBUG,
@@ -491,14 +517,6 @@ static int wpa_supplicant_get_pmk(struct wpa_sm *sm,
 	if (abort_cached && wpa_key_mgmt_wpa_ieee8021x(sm->key_mgmt) &&
 	    !wpa_key_mgmt_suite_b(sm->key_mgmt) &&
 	    !wpa_key_mgmt_ft(sm->key_mgmt)) {
-#ifdef CONFIG_IEEE8021X_AUTH
-		if (eapol_sm_get_eap_over_auth_frame(sm->eapol)) {
-			wpa_printf(MSG_DEBUG,
-				   "RSN: EAP over auth frame - skip EAPOL-Start");
-			return 0;
-		}
-#endif /* CONFIG_IEEE8021X_AUTH */
-
 		/* Send EAPOL-Start to trigger full EAP authentication. */
 		u8 *buf;
 		size_t buflen;
@@ -641,7 +659,8 @@ int wpa_supplicant_send_2_of_4(struct wpa_sm *sm, const unsigned char *dst,
 	}
 #endif /* CONFIG_TESTING_OPTIONS */
 
-	mic_len = wpa_mic_len(sm->key_mgmt, sm->pmk_len, sm->hash_alg);
+	mic_len = wpa_mic_len(sm->key_mgmt, sm->pmk_len, sm->hash_alg,
+			      sm->pasn_group);
 	hdrlen = sizeof(*reply) + mic_len + 2;
 	rbuf = wpa_sm_alloc_eapol(sm, IEEE802_1X_TYPE_EAPOL_KEY,
 				  NULL, hdrlen + wpa_ie_len + extra_len,
@@ -773,7 +792,7 @@ static int wpa_derive_ptk(struct wpa_sm *sm, const unsigned char *src_addr,
 			     sm->own_addr, wpa_sm_get_auth_addr(sm), sm->snonce,
 			     key->key_nonce, ptk, akmp,
 			     sm->pairwise_cipher, z, z_len,
-			     kdk_len);
+			     kdk_len, sm->pasn_group);
 	if (ret) {
 		wpa_printf(MSG_ERROR, "WPA: PTK derivation failed");
 		return ret;
@@ -1742,9 +1761,23 @@ static int wpa_supplicant_install_igtk(struct wpa_sm *sm,
 		keyidx, MAC2STR(igtk->pn));
 	wpa_hexdump_key(MSG_DEBUG, "WPA: IGTK", igtk->igtk, len);
 	if (keyidx > 4095) {
-		wpa_msg(sm->ctx->msg_ctx, MSG_WARNING,
-			"WPA: Invalid IGTK KeyID %d", keyidx);
-		return -1;
+		u16 masked = keyidx & 0x00FF;
+
+		if (masked == 4 || masked == 5) {
+			/* Some APs send an IGTK KeyID larger than 4095 with
+			 * a valid key index (4 or 5) in the lower octet and
+			 * spurious bits in the higher octet. Mask out the
+			 * higher octet and use the lower octet as the key index
+			 * instead of rejecting the IGTK and disconnecting. */
+			wpa_msg(sm->ctx->msg_ctx, MSG_INFO,
+				"WPA: Workaround for non-compliant AP: corrected IGTK KeyID %d to %d",
+				keyidx, masked);
+			keyidx = masked;
+		} else {
+			wpa_msg(sm->ctx->msg_ctx, MSG_WARNING,
+				"WPA: Invalid IGTK KeyID %d", keyidx);
+			return -1;
+		}
 	}
 	if (wpa_sm_set_key(sm, -1, wpa_cipher_to_alg(sm->mgmt_group_cipher),
 			   broadcast_ether_addr,
@@ -2355,6 +2388,50 @@ static int wpa_supplicant_validate_ie(struct wpa_sm *sm,
 }
 
 
+static int wpa_supplicant_validate_security_profile_elem(
+	struct wpa_sm *sm, const u8 *msg3_sp, size_t msg3_sp_len)
+{
+	const char *sp_fail = NULL;
+
+	/*
+	 * The Security Profile element is a BSS-wide attribute compared against
+	 * the Beacon/Probe Response copy, so this check applies to both MLO and
+	 * non-MLO connections. It is therefore kept out of
+	 * wpa_supplicant_validate_ie() (which is gated on !mlo) and called
+	 * unconditionally from wpa_supplicant_process_3_of_4().
+	 */
+	if (!sm->security_profile_active)
+		return 0;
+
+	if (sm->ap_security_profile && sm->ap_security_profile_len > 0) {
+		if (!msg3_sp || msg3_sp_len == 0) {
+			sp_fail = "present in Beacon/Probe Response frame but absent in EAPOL-Key msg 3/4";
+		} else if (msg3_sp_len != sm->ap_security_profile_len ||
+			   os_memcmp(msg3_sp, sm->ap_security_profile,
+				     sm->ap_security_profile_len) != 0) {
+			sp_fail = "in EAPOL-Key msg 3/4 does not match Beacon/Probe Response frame";
+		} else {
+			wpa_dbg(sm->ctx->msg_ctx, MSG_DEBUG,
+				"Security Profile element in EAPOL-Key msg 3/4 matches Beacon/Probe Response frame");
+		}
+	} else if (msg3_sp && msg3_sp_len > 0) {
+		sp_fail = "present in EAPOL-Key msg 3/4 but absent in Beacon/Probe Response frame";
+	}
+
+	if (!sp_fail)
+		return 0;
+
+	wpa_msg(sm->ctx->msg_ctx, MSG_INFO, "Security Profile element %s",
+		sp_fail);
+	wpa_hexdump(MSG_DEBUG,
+		    "Security Profile element in Beacon/Probe Response frame",
+		    sm->ap_security_profile, sm->ap_security_profile_len);
+	wpa_hexdump(MSG_DEBUG, "Security Profile element in EAPOL-Key msg 3/4",
+		    msg3_sp, msg3_sp_len);
+	return -1;
+}
+
+
 /**
  * wpa_supplicant_send_4_of_4 - Send message 4 of WPA/RSN 4-Way Handshake
  * @sm: Pointer to WPA state machine data from wpa_sm_init()
@@ -2405,7 +2482,8 @@ int wpa_supplicant_send_4_of_4(struct wpa_sm *sm, const unsigned char *dst,
 	}
 #endif /* CONFIG_TESTING_OPTIONS */
 
-	mic_len = wpa_mic_len(sm->key_mgmt, sm->pmk_len, sm->hash_alg);
+	mic_len = wpa_mic_len(sm->key_mgmt, sm->pmk_len, sm->hash_alg,
+			      sm->pasn_group);
 	hdrlen = sizeof(*reply) + mic_len + 2;
 	rbuf = wpa_sm_alloc_eapol(sm, IEEE802_1X_TYPE_EAPOL_KEY, NULL,
 				  hdrlen + kde_len + extra_len, &rlen,
@@ -2946,6 +3024,15 @@ static void wpa_supplicant_process_3_of_4(struct wpa_sm *sm,
 	if (!mlo && wpa_supplicant_validate_ie(sm, sm->bssid, &ie) < 0)
 		goto failed;
 
+	/*
+	 * The Security Profile element check compares the EAPOL-Key msg 3/4
+	 * copy against the Beacon/Probe Response frame copy and applies to
+	 * both MLO and non-MLO associations.
+	 */
+	if (wpa_supplicant_validate_security_profile_elem(
+		    sm, ie.security_profile, ie.security_profile_len) < 0)
+		goto failed;
+
 	if (wpa_handle_ext_key_id(sm, &ie))
 		goto failed;
 
@@ -3099,7 +3186,8 @@ static void wpa_supplicant_process_3_of_4(struct wpa_sm *sm,
 		sa = pmksa_cache_add(sm->pmksa, sm->pmk, sm->pmk_len, NULL,
 				     sm->ptk.kck, sm->ptk.kck_len,
 				     wpa_sm_get_auth_addr(sm), sm->own_addr,
-				     sm->network_ctx, sm->key_mgmt, NULL, 0);
+				     sm->network_ctx, sm->key_mgmt, NULL, 0,
+				     RSN_HASH_NOT_SPECIFIED);
 		if (!sm->cur_pmksa)
 			sm->cur_pmksa = sa;
 	}
@@ -3138,7 +3226,8 @@ static int wpa_supplicant_send_2_of_2(struct wpa_sm *sm,
 		kde_len = OCV_OCI_KDE_LEN;
 #endif /* CONFIG_OCV */
 
-	mic_len = wpa_mic_len(sm->key_mgmt, sm->pmk_len, sm->hash_alg);
+	mic_len = wpa_mic_len(sm->key_mgmt, sm->pmk_len, sm->hash_alg,
+			      sm->pasn_group);
 	hdrlen = sizeof(*reply) + mic_len + 2;
 	rbuf = wpa_sm_alloc_eapol(sm, IEEE802_1X_TYPE_EAPOL_KEY, NULL,
 				  hdrlen + kde_len, &rlen, (void *) &reply);
@@ -3582,14 +3671,16 @@ static int wpa_supplicant_verify_eapol_key_mic(struct wpa_sm *sm,
 {
 	u8 mic[WPA_EAPOL_KEY_MIC_MAX_LEN];
 	int ok = 0;
-	size_t mic_len = wpa_mic_len(sm->key_mgmt, sm->pmk_len, sm->hash_alg);
+	size_t mic_len = wpa_mic_len(sm->key_mgmt, sm->pmk_len, sm->hash_alg,
+				     sm->pasn_group);
 
 	os_memcpy(mic, key + 1, mic_len);
 	if (sm->tptk_set) {
 		os_memset(key + 1, 0, mic_len);
 		if (wpa_eapol_key_mic(sm->tptk.kck, sm->tptk.kck_len,
 				      sm->key_mgmt, sm->hash_alg,
-				      ver, buf, len, (u8 *) (key + 1)) < 0 ||
+				      ver, buf, len, (u8 *) (key + 1),
+				      sm->pasn_group) < 0 ||
 		    os_memcmp_const(mic, key + 1, mic_len) != 0) {
 			wpa_msg(sm->ctx->msg_ctx, MSG_WARNING,
 				"WPA: Invalid EAPOL-Key MIC "
@@ -3620,7 +3711,8 @@ static int wpa_supplicant_verify_eapol_key_mic(struct wpa_sm *sm,
 		os_memset(key + 1, 0, mic_len);
 		if (wpa_eapol_key_mic(sm->ptk.kck, sm->ptk.kck_len,
 				      sm->key_mgmt, sm->hash_alg,
-				      ver, buf, len, (u8 *) (key + 1)) < 0 ||
+				      ver, buf, len, (u8 *) (key + 1),
+				      sm->pasn_group) < 0 ||
 		    os_memcmp_const(mic, key + 1, mic_len) != 0) {
 			wpa_msg(sm->ctx->msg_ctx, MSG_WARNING,
 				"WPA: Invalid EAPOL-Key MIC - "
@@ -3988,7 +4080,8 @@ int wpa_sm_rx_eapol(struct wpa_sm *sm, const u8 *src_addr,
 	pmk_len = sm->pmk_len;
 	if (!pmk_len && sm->cur_pmksa)
 		pmk_len = sm->cur_pmksa->pmk_len;
-	mic_len = wpa_mic_len(sm->key_mgmt, pmk_len, sm->hash_alg);
+	mic_len = wpa_mic_len(sm->key_mgmt, pmk_len, sm->hash_alg,
+			      sm->pasn_group);
 	keyhdrlen = sizeof(*key) + mic_len + 2;
 
 	if (len < sizeof(*hdr) + keyhdrlen) {
@@ -4128,7 +4221,8 @@ int wpa_sm_rx_eapol(struct wpa_sm *sm, const u8 *src_addr,
 
 	if (ver == WPA_KEY_INFO_TYPE_HMAC_SHA1_AES &&
 	    (sm->key_mgmt != WPA_KEY_MGMT_IEEE8021X &&
-	     sm->key_mgmt != WPA_KEY_MGMT_PSK)) {
+	     sm->key_mgmt != WPA_KEY_MGMT_PSK &&
+	     sm->key_mgmt != WPA_KEY_MGMT_EPPKE)) {
 		wpa_msg(sm->ctx->msg_ctx, MSG_INFO,
 			"RSN: EAPOL-Key descriptor version %d not allowed due to negotiated AKM (0x%x)",
 			ver, sm->key_mgmt);
@@ -4237,6 +4331,11 @@ int wpa_sm_rx_eapol(struct wpa_sm *sm, const u8 *src_addr,
 		if ((mic_len && (key_info & WPA_KEY_INFO_MIC)) ||
 		    (!mic_len && (key_info & WPA_KEY_INFO_ENCR_KEY_DATA))) {
 			/* 1/2 Group Key Handshake */
+			if (sm->wnm_sleep_mode) {
+				wpa_msg(sm->ctx->msg_ctx, MSG_INFO,
+					"RSN: Discard unexpected group key handshake message 1 while in WNM sleep mode");
+				goto out;
+			}
 			if (sm->mlo.valid_links)
 				wpa_supplicant_process_mlo_1_of_2(sm, src_addr,
 								  key, key_data,
@@ -4503,6 +4602,7 @@ void wpa_sm_deinit(struct wpa_sm *sm)
 	os_free(sm->ap_rsne_override);
 	os_free(sm->ap_rsne_override_2);
 	os_free(sm->ap_rsnxe_override);
+	os_free(sm->ap_security_profile);
 	for (i = 0; i < MAX_NUM_MLD_LINKS; i++) {
 		os_free(sm->mlo.links[i].ap_rsne);
 		os_free(sm->mlo.links[i].ap_rsnxe);
@@ -4653,6 +4753,7 @@ void wpa_sm_notify_assoc(struct wpa_sm *sm, const u8 *bssid)
 #endif /* CONFIG_P2P */
 
 	sm->keyidx_active = 0;
+	sm->wnm_sleep_mode = false;
 }
 
 
@@ -4693,6 +4794,14 @@ void wpa_sm_notify_disassoc(struct wpa_sm *sm)
 	sm->msg_3_of_4_ok = 0;
 	os_memset(sm->bssid, 0, ETH_ALEN);
 	sm->hash_alg = RSN_HASH_NOT_SPECIFIED;
+	sm->wnm_sleep_mode = false;
+}
+
+
+void wpa_sm_notify_wnm_sleep_mode(struct wpa_sm *sm, bool active)
+{
+	if (sm)
+		sm->wnm_sleep_mode = active;
 }
 
 
@@ -4703,11 +4812,12 @@ void wpa_sm_notify_disassoc(struct wpa_sm *sm)
  * @pmk_len: The length of the new PMK in bytes
  * @pmkid: Calculated PMKID
  * @bssid: AA to add into PMKSA cache or %NULL to not cache the PMK
+ * @pasn_group: Negotiated group during PASN/EPPKE exchange
  *
  * Configure the PMK for WPA state machine.
  */
 void wpa_sm_set_pmk(struct wpa_sm *sm, const u8 *pmk, size_t pmk_len,
-		    const u8 *pmkid, const u8 *bssid)
+		    const u8 *pmkid, const u8 *bssid, u16 pasn_group)
 {
 	if (sm == NULL)
 		return;
@@ -4728,6 +4838,11 @@ void wpa_sm_set_pmk(struct wpa_sm *sm, const u8 *pmk, size_t pmk_len,
 	}
 #endif /* CONFIG_SAE */
 
+#ifdef CONFIG_ENC_ASSOC
+	if (sm->key_mgmt == WPA_KEY_MGMT_EPPKE)
+		sm->pasn_group = pasn_group;
+#endif /* CONFIG_ENC_ASSOC */
+
 #ifdef CONFIG_IEEE80211R
 	/* Set XXKey to be PSK for FT key derivation */
 	sm->xxkey_len = pmk_len;
@@ -4739,7 +4854,8 @@ void wpa_sm_set_pmk(struct wpa_sm *sm, const u8 *pmk, size_t pmk_len,
 						pmkid, NULL, 0, bssid,
 						sm->own_addr,
 						sm->network_ctx, sm->key_mgmt,
-						NULL, 0);
+						NULL, 0,
+						RSN_HASH_NOT_SPECIFIED);
 	}
 }
 
@@ -4837,6 +4953,13 @@ void wpa_sm_set_config(struct wpa_sm *sm, struct rsn_supp_config *config)
 		}
 #endif /* CONFIG_FILS */
 		sm->beacon_prot = config->beacon_prot;
+		sm->disable_pmksa_caching = config->disable_pmksa_caching;
+		if (sm->disable_pmksa_caching) {
+			pmksa_cache_clear_current(sm);
+			if (wpa_sm_get_state(sm) != WPA_COMPLETED)
+				pmksa_cache_flush(sm->pmksa, sm->network_ctx,
+						  NULL, 0, false, NULL);
+		}
 	} else {
 		sm->network_ctx = NULL;
 		sm->allowed_pairwise_cipher = 0;
@@ -4850,6 +4973,7 @@ void wpa_sm_set_config(struct wpa_sm *sm, struct rsn_supp_config *config)
 		sm->owe_ptk_workaround = 0;
 		sm->beacon_prot = 0;
 		sm->force_kdk_derivation = false;
+		sm->disable_pmksa_caching = false;
 	}
 }
 
@@ -5219,6 +5343,9 @@ int wpa_sm_set_param(struct wpa_sm *sm, enum wpa_sm_conf_params param,
 	case WPA_PARAM_PMKSA_CACHING_PRIVACY:
 		sm->pmksa_privacy = !!value;
 		break;
+	case WPA_PARAM_SECURITY_PROFILE_ACTIVE:
+		sm->security_profile_active = !!value;
+		break;
 	default:
 		break;
 	}
@@ -5247,6 +5374,7 @@ static const u8 * wpa_sm_get_ap_rsne(struct wpa_sm *sm, size_t *len)
 static const u8 * wpa_sm_get_ap_rsnxe(struct wpa_sm *sm, size_t *len)
 {
 	if (sm->rsn_override != RSN_OVERRIDE_NOT_USED &&
+	    sm->rsn_override != RSN_OVERRIDE_RSNE &&
 	    sm->ap_rsnxe_override && sm->ap_rsnxe_override_len) {
 		*len = sm->ap_rsnxe_override_len;
 		return sm->ap_rsnxe_override;
@@ -5276,6 +5404,7 @@ int wpa_sm_get_status(struct wpa_sm *sm, char *buf, size_t buflen,
 	int ret;
 	const u8 *rsne;
 	size_t rsne_len;
+	size_t mic_len;
 
 	rsne = wpa_sm_get_ap_rsne(sm, &rsne_len);
 
@@ -5315,6 +5444,85 @@ int wpa_sm_get_status(struct wpa_sm *sm, char *buf, size_t buflen,
 				return pos - buf;
 			pos += ret;
 		}
+	}
+
+	if (sm->security_profile) {
+		ret = os_snprintf(pos, end - pos, "security_profile=%u\n",
+			sm->security_profile->number);
+		if (os_snprintf_error(end - pos, ret))
+			return pos - buf;
+		pos += ret;
+	}
+
+	if (sm->pmk_len) {
+		ret = os_snprintf(pos, end - pos, "pmk_len=%zu\n", sm->pmk_len);
+		if (os_snprintf_error(end - pos, ret))
+			return pos - buf;
+		pos += ret;
+	}
+	if (sm->ptk.ptk_len) {
+		ret = os_snprintf(pos, end - pos, "ptk_len=%zu\n",
+				  sm->ptk.ptk_len);
+		if (os_snprintf_error(end - pos, ret))
+			return pos - buf;
+		pos += ret;
+	}
+	if (sm->ptk.kck_len) {
+		ret = os_snprintf(pos, end - pos, "kck_len=%zu\n",
+				  sm->ptk.kck_len);
+		if (os_snprintf_error(end - pos, ret))
+			return pos - buf;
+		pos += ret;
+	}
+	if (sm->ptk.kek_len) {
+		ret = os_snprintf(pos, end - pos, "kek_len=%zu\n",
+				  sm->ptk.kek_len);
+		if (os_snprintf_error(end - pos, ret))
+			return pos - buf;
+		pos += ret;
+	}
+	if (sm->ptk.tk_len) {
+		ret = os_snprintf(pos, end - pos, "tk_len=%zu\n",
+				  sm->ptk.tk_len);
+		if (os_snprintf_error(end - pos, ret))
+			return pos - buf;
+		pos += ret;
+	}
+	if (sm->ptk.kck2_len) {
+		ret = os_snprintf(pos, end - pos, "kck2_len=%zu\n",
+				  sm->ptk.kck2_len);
+		if (os_snprintf_error(end - pos, ret))
+			return pos - buf;
+		pos += ret;
+	}
+	if (sm->ptk.kek2_len) {
+		ret = os_snprintf(pos, end - pos, "kek2_len=%zu\n",
+				  sm->ptk.kek2_len);
+		if (os_snprintf_error(end - pos, ret))
+			return pos - buf;
+		pos += ret;
+	}
+	if (sm->ptk.kdk_len) {
+		ret = os_snprintf(pos, end - pos, "kdk_len=%zu\n",
+				  sm->ptk.kdk_len);
+		if (os_snprintf_error(end - pos, ret))
+			return pos - buf;
+		pos += ret;
+	}
+	if (sm->ptk.ltf_keyseed_len) {
+		ret = os_snprintf(pos, end - pos, "ltf_keyseed_len=%zu\n",
+				  sm->ptk.ltf_keyseed_len);
+		if (os_snprintf_error(end - pos, ret))
+			return pos - buf;
+		pos += ret;
+	}
+	mic_len = wpa_mic_len(sm->key_mgmt, sm->pmk_len, sm->hash_alg,
+			      sm->pasn_group);
+	if (mic_len) {
+		ret = os_snprintf(pos, end - pos, "mic_len=%zu\n", mic_len);
+		if (os_snprintf_error(end - pos, ret))
+			return pos - buf;
+		pos += ret;
 	}
 
 	return pos - buf;
@@ -5629,6 +5837,27 @@ int wpa_sm_set_assoc_rsnxe(struct wpa_sm *sm, const u8 *ie, size_t len)
 
 
 /**
+ * wpa_sm_set_security_profile - Set selected security profile for association
+ * @sm: Pointer to WPA state machine data from wpa_sm_init()
+ * @sp: Pointer to the security profile entyr of %NULL for none
+ * Returns: 0 on success, -1 on failure
+ *
+ * Inform WPA state machine about the security profile that was selected for
+ * association.
+ */
+int wpa_sm_set_security_profile(struct wpa_sm *sm,
+				const struct security_profile_entry *sp)
+{
+	if (!sm)
+		return -1;
+
+	sm->security_profile = sp;
+
+	return 0;
+}
+
+
+/**
  * wpa_sm_set_ap_wpa_ie - Set AP WPA IE from Beacon/ProbeResp
  * @sm: Pointer to WPA state machine data from wpa_sm_init()
  * @ie: Pointer to IE data (starting from id)
@@ -5805,6 +6034,46 @@ int wpa_sm_set_ap_rsnxe_override(struct wpa_sm *sm, const u8 *ie, size_t len)
 
 
 /**
+ * wpa_sm_set_ap_security_profile - Set AP Security Profile element from a Beacon/Probe Response frame
+ * @sm: Pointer to WPA state machine data from wpa_sm_init()
+ * @elem: Pointer to the element (starting from id), or NULL to clear
+ * @len: Element length
+ * Returns: 0 on success, -1 on failure
+ *
+ * Inform the RSN state machine about the Security Profile element used in
+ * Beacon or Probe Response frames. The copy is stored and compared against the
+ * element received in EAPOL-Key msg 3/4 and encrypted (Re)Association
+ * Response frames.
+ */
+int wpa_sm_set_ap_security_profile(struct wpa_sm *sm, const u8 *elem,
+				   size_t len)
+{
+	if (!sm)
+		return -1;
+
+	os_free(sm->ap_security_profile);
+	if (!elem || len == 0) {
+		wpa_dbg(sm->ctx->msg_ctx, MSG_DEBUG,
+			"RSN: Clearing AP Security Profile element");
+		sm->ap_security_profile = NULL;
+		sm->ap_security_profile_len = 0;
+	} else {
+		wpa_hexdump(MSG_DEBUG, "RSN: Set AP Security Profile element",
+			    elem, len);
+		sm->ap_security_profile = os_memdup(elem, len);
+		if (!sm->ap_security_profile) {
+			sm->ap_security_profile_len = 0;
+			return -1;
+		}
+
+		sm->ap_security_profile_len = len;
+	}
+
+	return 0;
+}
+
+
+/**
  * wpa_sm_parse_own_wpa_ie - Parse own WPA/RSN IE
  * @sm: Pointer to WPA state machine data from wpa_sm_init()
  * @data: Pointer to data area for parsing results
@@ -5855,13 +6124,17 @@ void wpa_sm_pmksa_cache_add(struct wpa_sm *sm, const u8 *pmk, size_t pmk_len,
 {
 	sm->cur_pmksa = pmksa_cache_add(sm->pmksa, pmk, pmk_len, pmkid, NULL, 0,
 					bssid, sm->own_addr, sm->network_ctx,
-					sm->key_mgmt, fils_cache_id, 0);
+					sm->key_mgmt, fils_cache_id, 0,
+					RSN_HASH_NOT_SPECIFIED);
 }
 
 
 int wpa_sm_pmksa_exists(struct wpa_sm *sm, const u8 *bssid, const u8 *own_addr,
 			const void *network_ctx)
 {
+	if (sm->disable_pmksa_caching)
+		return 0;
+
 	return pmksa_cache_get(sm->pmksa, bssid, own_addr, NULL, network_ctx,
 			       0) != NULL;
 }
@@ -5873,6 +6146,9 @@ struct rsn_pmksa_cache_entry * wpa_sm_pmksa_cache_get(struct wpa_sm *sm,
 						      const void *network_ctx,
 						      int akmp)
 {
+	if (sm->disable_pmksa_caching)
+		return NULL;
+
 	return pmksa_cache_get(sm->pmksa, aa, sm->own_addr, pmkid, network_ctx,
 			       akmp);
 }
@@ -6130,6 +6406,16 @@ const u8 * wpa_sm_get_anonce(struct wpa_sm *sm)
 	return sm->anonce;
 }
 
+
+void wpa_sm_set_test_random_pmkid_count(struct wpa_sm *sm, unsigned int count)
+{
+	if (!sm)
+		return;
+	wpa_printf(MSG_DEBUG,
+		   "TESTING: Set random PMKID injection count to %u", count);
+	sm->test_random_pmkid_count = count;
+}
+
 #endif /* CONFIG_TESTING_OPTIONS */
 
 
@@ -6339,6 +6625,8 @@ int fils_process_auth(struct wpa_sm *sm, const u8 *bssid, const u8 *data,
 			wpa_printf(MSG_DEBUG, "FILS: No ECDH state available");
 			goto fail;
 		}
+		wpa_hexdump(MSG_DEBUG, "FILS: Peer ECDH public key",
+			    pos, sm->fils_dh_elem_len);
 		dh_ss = crypto_ecdh_set_peerkey(sm->fils_ecdh, 1, pos,
 						sm->fils_dh_elem_len);
 		if (!dh_ss) {
@@ -6429,6 +6717,12 @@ int fils_process_auth(struct wpa_sm *sm, const u8 *bssid, const u8 *data,
 		wpa_hexdump(MSG_DEBUG, "FILS: PMKID List",
 			    rsn.pmkid, rsn.num_pmkid * PMKID_LEN);
 
+		if (!sm->cur_pmksa) {
+			wpa_printf(MSG_DEBUG,
+				   "FILS: Unexpected PMKID in Authentication frame when no PMKSA was proposed");
+			goto fail;
+		}
+
 		if (rsn.num_pmkid != 1) {
 			wpa_printf(MSG_DEBUG, "FILS: Invalid PMKID selection");
 			goto fail;
@@ -6514,7 +6808,8 @@ int fils_process_auth(struct wpa_sm *sm, const u8 *bssid, const u8 *data,
 						sm->fils_erp_pmkid, NULL, 0,
 						sm->bssid, sm->own_addr,
 						sm->network_ctx, sm->key_mgmt,
-						NULL, 0);
+						NULL, 0,
+						RSN_HASH_NOT_SPECIFIED);
 	}
 
 	if (!sm->cur_pmksa) {
@@ -7292,6 +7587,8 @@ int owe_process_assoc_resp(struct wpa_sm *sm, const u8 *bssid,
 	else
 		return -1;
 
+	wpa_hexdump(MSG_DEBUG, "OWE: Peer ECDH public key",
+		    elems.owe_dh + 2, elems.owe_dh_len - 2);
 	secret = crypto_ecdh_set_peerkey(sm->owe_ecdh, 0,
 					 elems.owe_dh + 2,
 					 elems.owe_dh_len - 2);
@@ -7300,7 +7597,7 @@ int owe_process_assoc_resp(struct wpa_sm *sm, const u8 *bssid,
 		wpa_printf(MSG_DEBUG, "OWE: Invalid peer DH public key");
 		return -1;
 	}
-	wpa_hexdump_buf_key(MSG_DEBUG, "OWE: DH shared secret", secret);
+	wpa_hexdump_buf_key(MSG_DEBUG, "OWE: ECDH shared secret", secret);
 
 	/* prk = HKDF-extract(C | A | group, z) */
 
@@ -7384,7 +7681,7 @@ int owe_process_assoc_resp(struct wpa_sm *sm, const u8 *bssid,
 	wpa_hexdump(MSG_DEBUG, "OWE: PMKID", pmkid, PMKID_LEN);
 	pmksa_cache_add(sm->pmksa, sm->pmk, sm->pmk_len, pmkid, NULL, 0,
 			bssid, sm->own_addr, sm->network_ctx, sm->key_mgmt,
-			NULL, 0);
+			NULL, 0, RSN_HASH_NOT_SPECIFIED);
 
 	return 0;
 }
@@ -7479,7 +7776,7 @@ struct wpabuf * wpa_sm_known_sta_identification(struct wpa_sm *sm, const u8 *aa,
 		return NULL;
 
 	mic_len = wpa_mic_len(sm->last_kck_key_mgmt, sm->last_kck_pmk_len,
-			      sm->hash_alg);
+			      sm->hash_alg, sm->pasn_group);
 
 	ie = wpabuf_alloc(3 + 8 + 1 + mic_len);
 	if (!ie)
@@ -7495,7 +7792,7 @@ struct wpabuf * wpa_sm_known_sta_identification(struct wpa_sm *sm, const u8 *aa,
 	if (wpa_eapol_key_mic(sm->last_kck, sm->last_kck_len,
 			      sm->last_kck_key_mgmt, sm->hash_alg,
 			      sm->last_kck_eapol_key_ver,
-			      start, 8, mic) < 0) {
+			      start, 8, mic, sm->pasn_group) < 0) {
 		wpabuf_free(ie);
 		return NULL;
 	}
@@ -7717,6 +8014,47 @@ int process_encrypted_assoc_resp(struct wpa_sm *sm, int valid_links,
 			return -1;
 	}
 
+	if (sm->security_profile_active) {
+		const u8 *assoc_sp = elems.security_profile;
+		size_t assoc_sp_len = elems.security_profile_len;
+
+		if (sm->ap_security_profile &&
+		    sm->ap_security_profile_len > 2) {
+			if (!assoc_sp || assoc_sp_len == 0) {
+				wpa_msg(sm->ctx->msg_ctx, MSG_INFO,
+					"ENC_ASSOC: Security Profile element present in Beacon/Probe Response frame but absent in (Re)Association Response frame");
+				wpa_hexdump(MSG_DEBUG,
+					    "ENC_ASSOC: Security Profile element in Beacon/Probe Response frame",
+					    sm->ap_security_profile,
+					    sm->ap_security_profile_len);
+				return -1;
+			}
+			if (sm->ap_security_profile_len - 3 != assoc_sp_len ||
+			    os_memcmp(sm->ap_security_profile + 3,
+				      assoc_sp, assoc_sp_len) != 0) {
+				wpa_msg(sm->ctx->msg_ctx, MSG_INFO,
+					"ENC_ASSOC: Security Profile element mismatch between Beacon/Probe Response frame and (Re)Association Response frame");
+				wpa_hexdump(MSG_DEBUG,
+					    "ENC_ASSOC: Security Profile element in Beacon/Probe Response frame",
+					    sm->ap_security_profile,
+					    sm->ap_security_profile_len);
+				wpa_hexdump(MSG_DEBUG,
+					    "ENC_ASSOC: Security Profile element in (Re)Association Response frame",
+					    assoc_sp, assoc_sp_len);
+				return -1;
+			}
+			wpa_printf(MSG_DEBUG,
+				   "ENC_ASSOC: Security Profile element in (Re)Association Response frame matches Beacon/Probe Response frame");
+		} else if (assoc_sp && assoc_sp_len > 0) {
+			wpa_msg(sm->ctx->msg_ctx, MSG_INFO,
+				"ENC_ASSOC: Security Profile element present in (Re)Association Response frame but absent in Beacon/Probe Response frame");
+			wpa_hexdump(MSG_DEBUG,
+				    "ENC_ASSOC: Security Profile element in (Re)Association Response frame",
+				    assoc_sp, assoc_sp_len);
+			return -1;
+		}
+	}
+
 	/* TODO: Check for RSNE/RSNXE mismatch for per-STA profile for MLO */
 
 	/* Key Delivery element */
@@ -7798,18 +8136,6 @@ void wpa_sm_set_802_1x_auth_caps(struct wpa_sm *sm, u64 flags2)
 {
 	sm->eap_over_auth_frame =
 		!!(flags2 & WPA_DRIVER_FLAGS2_802_1X_AUTH);
-}
-
-
-const u8 * wpa_sm_get_pmk(struct wpa_sm *sm, const u8 *addr, const u8 *pmkid,
-			  size_t *pmk_len)
-{
-	if (wpa_supplicant_get_pmk(sm, addr, pmkid) < 0 ||
-	    sm->pmk_len == 0)
-		return NULL;
-
-	*pmk_len = sm->pmk_len;
-	return sm->pmk;
 }
 
 #endif /* CONFIG_IEEE8021X_AUTH */

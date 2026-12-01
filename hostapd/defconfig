@@ -434,3 +434,15 @@ CONFIG_DPP2=y
 # used as part of Robust AV Streaming. At present, this enables DSCP Policy
 # capability handling in hostapd.
 #CONFIG_ROBUST_AV=y
+
+# Automated Frequency Coordination for 6 GHz outdoor
+#CONFIG_AFC=y
+
+# Post quantum cryptography (IEEE P802.11bt)
+# Note: These features are experimental and still changing; do not enable for
+# production use.
+#CONFIG_PQC=y
+
+# Wi-Fi statistics collection and WBA Connect-Info reporting in RADIUS
+# (draft-ietf-radext-connectinfo-02)
+#CONFIG_WIFI_STATS=y

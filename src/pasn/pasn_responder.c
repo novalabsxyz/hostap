@@ -20,7 +20,6 @@
 #include "crypto/sha512.h"
 #include "crypto/random.h"
 #include "crypto/crypto.h"
-#include "ap/hostapd.h"
 #include "ap/comeback_token.h"
 #include "ap/ieee802_1x.h"
 #include "ap/pmksa_cache_auth.h"
@@ -46,7 +45,8 @@ int pasn_responder_pmksa_cache_add(struct rsn_pmksa_cache *pmksa,
 				   const u8 *pmkid, int akmp)
 {
 	if (pmksa_cache_auth_add(pmksa, pmk, pmk_len, pmkid, NULL, 0, own_addr,
-				 bssid, 0, NULL, akmp))
+				 bssid, 0, NULL, akmp,
+				 RSN_HASH_NOT_SPECIFIED))
 		return 0;
 	return -1;
 }
@@ -279,7 +279,8 @@ static int pasn_wd_handle_sae_confirm(struct pasn_data *pasn,
 #endif /* CONFIG_PMKSA_PRIVACY */
 	pmksa_cache_auth_add(pasn->pmksa, pasn->sae.pmk, pasn->sae.pmk_len,
 			     pasn->sae.pmkid, NULL, 0, pasn->own_addr,
-			     peer_addr, 0, NULL, pasn->sae.akmp);
+			     peer_addr, 0, NULL, pasn->sae.akmp,
+			     RSN_HASH_NOT_SPECIFIED);
 	return 0;
 }
 
@@ -363,7 +364,7 @@ static struct wpabuf * pasn_get_fils_wd(struct pasn_data *pasn)
 	wpabuf_put_le16(buf, WLAN_STATUS_SUCCESS);
 
 	/* Own RSNE */
-	wpa_pasn_add_rsne(buf, NULL, pasn->akmp, pasn->cipher);
+	wpa_pasn_add_rsne(buf, NULL, pasn->akmp, pasn->cipher, 0);
 
 	/* FILS Nonce */
 	wpabuf_put_u8(buf, WLAN_EID_EXTENSION);
@@ -397,11 +398,12 @@ static struct wpabuf * pasn_get_wrapped_data(struct pasn_data *pasn)
 #ifdef CONFIG_ENC_ASSOC
 	case WPA_KEY_MGMT_EPPKE:
 		/* EPPKE without base AKM: no wrapped data per
-		 * IEEE P802.11bi/D4.0, 12.16.9.1 */
+		 * IEEE Std 802.11bi-2026, 12.16.9.1 */
 		return NULL;
 #endif /* CONFIG_ENC_ASSOC */
 	case WPA_KEY_MGMT_SAE:
 	case WPA_KEY_MGMT_SAE_EXT_KEY:
+	case WPA_KEY_MGMT_FT_SAE_EXT_KEY:
 #ifdef CONFIG_SAE
 		return pasn_get_sae_wd(pasn);
 #else /* CONFIG_SAE */
@@ -462,6 +464,7 @@ pasn_derive_keys(struct pasn_data *pasn,
 #ifdef CONFIG_SAE
 		case WPA_KEY_MGMT_SAE:
 		case WPA_KEY_MGMT_SAE_EXT_KEY:
+		case WPA_KEY_MGMT_FT_SAE_EXT_KEY:
 			if (pasn->sae.state == SAE_COMMITTED) {
 				pmk_len = pasn->sae.pmk_len;
 				os_memcpy(pmk, pasn->sae.pmk, pmk_len);
@@ -487,7 +490,8 @@ pasn_derive_keys(struct pasn_data *pasn,
 	if (pasn->derive_kek) {
 		if (!pasn->kek_len)
 			pasn->kek_len = wpa_kek_len(pasn->akmp,
-						    pasn->pmk_len);
+						    pasn->pmk_len,
+						    pasn->group);
 		wpa_printf(MSG_DEBUG, "PASN: kek_len=%zu", pasn->kek_len);
 	}
 #endif /* CONFIG_ENC_ASSOC */
@@ -585,6 +589,7 @@ int handle_auth_pasn_resp(struct pasn_data *pasn, const u8 *own_addr,
 	size_t frame_len, data_len;
 	int ret;
 	const u8 *pmkid = NULL;
+	bool compressed = !pasn->uncompressed;
 
 	wpa_printf(MSG_DEBUG, "PASN: Building frame 2: status=%u", status);
 
@@ -620,6 +625,7 @@ int handle_auth_pasn_resp(struct pasn_data *pasn, const u8 *own_addr,
 		pmkid = pmksa->pmkid;
 #ifdef CONFIG_SAE
 	} else if (pasn->akmp == WPA_KEY_MGMT_SAE ||
+		   pasn->akmp == WPA_KEY_MGMT_FT_SAE_EXT_KEY ||
 		   pasn->akmp == WPA_KEY_MGMT_SAE_EXT_KEY) {
 		wpa_printf(MSG_DEBUG, "PASN: Use SAE PMKID");
 		pmkid = pasn->sae.pmkid;
@@ -649,7 +655,7 @@ int handle_auth_pasn_resp(struct pasn_data *pasn, const u8 *own_addr,
 #endif /* CONFIG_ENC_ASSOC */
 	} else {
 		if (wpa_pasn_add_rsne(buf, pmkid,
-				      pasn->akmp, pasn->cipher) < 0)
+				      pasn->akmp, pasn->cipher, 0) < 0)
 			goto fail;
 	}
 	/* No need to derive PMK if PMKSA is given */
@@ -659,9 +665,10 @@ int handle_auth_pasn_resp(struct pasn_data *pasn, const u8 *own_addr,
 		pasn->wrapped_data_format = WPA_PASN_WRAPPED_DATA_NO;
 
 	/* Get public key */
-	pubkey = crypto_ecdh_get_pubkey(pasn->ecdh, 0);
-	pubkey = wpabuf_zeropad(pubkey,
-				crypto_ecdh_prime_len(pasn->ecdh));
+	pubkey = crypto_ecdh_get_pubkey(pasn->ecdh, !compressed);
+	if (compressed)
+		pubkey = wpabuf_zeropad(pubkey,
+					crypto_ecdh_prime_len(pasn->ecdh));
 	if (!pubkey) {
 		wpa_printf(MSG_DEBUG, "PASN: Failed to get pubkey");
 		goto fail;
@@ -680,7 +687,7 @@ int handle_auth_pasn_resp(struct pasn_data *pasn, const u8 *own_addr,
 
 	wpa_pasn_add_parameter_ie(buf, pasn->group,
 				  pasn->wrapped_data_format,
-				  pubkey, true, NULL, 0);
+				  pubkey, compressed, NULL, 0);
 
 	wpabuf_free(pubkey);
 	pubkey = NULL;
@@ -730,7 +737,7 @@ int handle_auth_pasn_resp(struct pasn_data *pasn, const u8 *own_addr,
 			goto fail;
 
 		if (wpa_pasn_add_rsne(rsn_buf, pmkid,
-				      pasn->akmp, pasn->cipher) < 0)
+				      pasn->akmp, pasn->cipher, 0) < 0)
 			goto fail;
 
 		rsn_ie = wpabuf_head_u8(rsn_buf);
@@ -808,11 +815,11 @@ pasn_resp_find_pmksa(struct pasn_data *pasn, const struct ieee80211_mgmt *mgmt,
 		     const u8 *pmkid)
 {
 #ifdef CONFIG_PMKSA_PRIVACY
-	/* Per IEEE 802.11bi/D4.0, 12.16.7 (PMKSA caching privacy), a STA can
-	 * randomize its MAC address or MLD MAC address to avoid tracking based
-	 * on the MAC address. With PMKSA caching privacy, PMKSA entries can
-	 * still be found using the latest derived PMKID. In this cases, the MAC
-	 * address matching is not used. */
+	/* Per IEEE Std 802.11bi-2026, 12.16.7 (PMKSA caching privacy), a STA
+	 * can randomize its MAC address or MLD MAC address to avoid tracking
+	 * based on the MAC address. With PMKSA caching privacy, PMKSA entries
+	 * can still be found using the latest derived PMKID. In this cases,
+	 * the MAC address matching is not used. */
 	if (pasn->pmksa_cache_search &&
 	    mgmt->u.auth.auth_alg == WLAN_AUTH_EPPKE &&
 	    pasn->pmksa_caching_privacy &&
@@ -861,7 +868,8 @@ int handle_auth_pasn_1(struct pasn_data *pasn,
 		goto send_resp;
 	}
 
-	if (ieee802_11_parse_elems(mgmt->u.auth.variable,
+	if (len < offsetof(struct ieee80211_mgmt, u.auth.variable) ||
+	    ieee802_11_parse_elems(mgmt->u.auth.variable,
 				   len - offsetof(struct ieee80211_mgmt,
 						  u.auth.variable),
 				   &elems, 0) == ParseFailed) {
@@ -894,7 +902,7 @@ int handle_auth_pasn_1(struct pasn_data *pasn,
 	}
 
 #ifdef CONFIG_ENC_ASSOC
-	/* IEEE 802.11bi/D4.0, 12.16.9.1 (Enhanced privacy protection key
+	/* IEEE Std 802.11bi-2026, 12.16.9 (Enhanced privacy protection key
 	 * exchange) allows the use of SAE-EXT/FT-SAE-EXT as the base AKMP.
 	 * When not using mutual authentication, the EPPKE AKMP itself is
 	 * used as the selected AKMP in the RSNE (no base AKM case).
@@ -908,11 +916,26 @@ int handle_auth_pasn_1(struct pasn_data *pasn,
 	}
 #endif /* CONFIG_ENC_ASSOC */
 
-	if (!(rsn_data.key_mgmt & pasn->wpa_key_mgmt) ||
-	    !(rsn_data.pairwise_cipher & pasn->rsn_pairwise)) {
-		wpa_printf(MSG_DEBUG, "PASN: Mismatch in AKMP/cipher");
+	if (!(rsn_data.key_mgmt & pasn->wpa_key_mgmt)) {
+		wpa_printf(MSG_DEBUG, "PASN: Mismatch in AKMP");
 		status = WLAN_STATUS_INVALID_RSNE;
 		goto send_resp;
+	}
+
+	if (pasn->sec_prof_enabled && pasn->sec_prof_used) {
+		if (!(rsn_data.pairwise_cipher & WPA_CIPHER_GCMP_256)) {
+			wpa_printf(MSG_DEBUG,
+				   "PASN: Pairwise cipher not allowed for security profile");
+			status = WLAN_STATUS_INVALID_RSNE;
+			goto send_resp;
+		}
+	} else {
+		if (!(rsn_data.pairwise_cipher & pasn->rsn_pairwise)) {
+			wpa_printf(MSG_DEBUG,
+				   "PASN: Mismatch in pairwise cipher");
+			status = WLAN_STATUS_INVALID_RSNE;
+			goto send_resp;
+		}
 	}
 
 	pasn->akmp = rsn_data.key_mgmt;
@@ -1049,6 +1072,8 @@ int handle_auth_pasn_1(struct pasn_data *pasn,
 		goto send_resp;
 	}
 
+	wpa_hexdump(MSG_DEBUG, "PASN: Peer ECDH public key",
+		    pasn_params.pubkey, pasn_params.pubkey_len);
 	secret = crypto_ecdh_set_peerkey(pasn->ecdh, inc_y,
 					 pasn_params.pubkey + 1,
 					 pasn_params.pubkey_len - 1);
@@ -1057,6 +1082,7 @@ int handle_auth_pasn_1(struct pasn_data *pasn,
 		status = WLAN_STATUS_UNSPECIFIED_FAILURE;
 		goto send_resp;
 	}
+	wpa_hexdump_buf_key(MSG_DEBUG, "PASN: ECDH shared secret", secret);
 
 	if (!pasn->noauth && (pasn->akmp == WPA_KEY_MGMT_PASN ||
 			      pasn->akmp == WPA_KEY_MGMT_EPPKE) &&
@@ -1078,6 +1104,7 @@ int handle_auth_pasn_1(struct pasn_data *pasn,
 
 #ifdef CONFIG_SAE
 		if (pasn->akmp == WPA_KEY_MGMT_SAE ||
+		    pasn->akmp == WPA_KEY_MGMT_FT_SAE_EXT_KEY ||
 		    pasn->akmp == WPA_KEY_MGMT_SAE_EXT_KEY) {
 			ret = pasn_wd_handle_sae_commit(pasn, own_addr,
 							peer_addr,
@@ -1257,7 +1284,8 @@ int handle_auth_pasn_3(struct pasn_data *pasn, const u8 *own_addr,
 	size_t copy_len, mic_offset;
 	u8 hash[SHA512_MAC_LEN];
 
-	if (ieee802_11_parse_elems(mgmt->u.auth.variable,
+	if (len < offsetof(struct ieee80211_mgmt, u.auth.variable) ||
+	    ieee802_11_parse_elems(mgmt->u.auth.variable,
 				   len - offsetof(struct ieee80211_mgmt,
 						  u.auth.variable),
 				   &elems, 0) == ParseFailed) {
@@ -1341,6 +1369,7 @@ int handle_auth_pasn_3(struct pasn_data *pasn, const u8 *own_addr,
 
 #ifdef CONFIG_SAE
 		if (pasn->akmp == WPA_KEY_MGMT_SAE ||
+		    pasn->akmp == WPA_KEY_MGMT_FT_SAE_EXT_KEY ||
 		    pasn->akmp == WPA_KEY_MGMT_SAE_EXT_KEY) {
 			ret = pasn_wd_handle_sae_confirm(pasn, peer_addr,
 							 wrapped_data);

@@ -256,6 +256,10 @@ extern "C" {
 #define NAN_BOOTSTRAP_SUCCESS "NAN-BOOTSTRAP-SUCCESS "
 #define NAN_BOOTSTRAP_FAILURE "NAN-BOOTSTRAP-FAILURE "
 #define NAN_NIK_RECEIVED "NAN-NIK-RECEIVED "
+/* A paired peer updated or revoked its Public Key Record:
+ * addr=<peer NMI> iik=<IIK> revoked=<0/1>
+ */
+#define NAN_PKR_UPDATE "NAN-PKR-UPDATE "
 #define NAN_PAIRING_REQUEST "NAN-PAIRING-REQUEST "
 #define NAN_PEER_SCHEDULE_CHANGED "NAN-PEER-SCHEDULE-CHANGED "
 #define NAN_SCHEDULE_UPDATE_DONE "NAN-SCHEDULE-UPDATE-DONE "
@@ -265,6 +269,19 @@ extern "C" {
  * status=<success|failure> [nd_pmk=<hex>]
  */
 #define NAN_PAIRING_STATUS "NAN-PAIRING-STATUS "
+
+/* NAN Connection Management security association terminated
+ * addr=<peer NMI> sa=<npksa|nm_tksa|nd_tksa>
+ * [init_ndi=<Initiator NDI> resp_ndi=<Responder NDI>]
+ * locally_generated=<0|1>
+ */
+#define NAN_CM_TERMINATED "NAN-CM-TERMINATED "
+
+/* NAN Connection Management ND-TK of an NDP rekeyed
+ * addr=<peer NMI> ndp_id=<NDP ID> init_ndi=<Initiator NDI>
+ * resp_ndi=<Responder NDI>
+ */
+#define NAN_CM_ND_TK_REKEYED "NAN-CM-ND-TK-REKEYED "
 
 /* NAN local schedule channel evacuation.
  * parameters: map_id=<map_id> freq=<freq>
@@ -524,6 +541,9 @@ extern "C" {
  */
 #define PR_PEER_FOUND "PR-PEER-FOUND "
 
+#define AFC_EVENT_RECEIVED "AFC-EVENT-RECEIVED "
+#define AFC_EVENT_COMPLETE "AFC-EVENT-COMPLETE "
+
 /* BSS command information masks */
 
 #define WPA_BSS_MASK_ALL		0xFFFDFFFF
@@ -555,6 +575,7 @@ extern "C" {
 #define WPA_BSS_MASK_RNR		BIT(25)
 #define WPA_BSS_MASK_ML			BIT(26)
 #define WPA_BSS_MASK_AP_MLD_ADDR	BIT(27)
+#define WPA_BSS_MASK_TIME_ZONE		BIT(28)
 
 
 /* VENDOR_ELEM_* frame id values */

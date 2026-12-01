@@ -123,7 +123,7 @@ static u16 wpa_own_rsn_capab(struct wpa_auth_config *conf,
 static u8 * rsne_write_data(u8 *buf, size_t len, u8 *pos, int group,
 			    int pairwise, int key_mgmt, u16 rsn_capab,
 			    const u8 *pmkid, enum mfp_options mfp,
-			    int group_mgmt_cipher)
+			    int group_mgmt_cipher, bool pqc_enabled)
 {
 	int num_suites, res;
 	u8 *count;
@@ -319,7 +319,14 @@ static u8 * rsne_write_data(u8 *buf, size_t len, u8 *pos, int group,
 	}
 #endif /* CONFIG_RSN_TESTING */
 
-	if (num_suites == 0) {
+	/*
+	 * WPA_KEY_MGMT_802_1X_PQC and WPA_KEY_MGMT_FT_802_1X_PQC are not
+	 * required to be included in the RSNE in Beacon/Probe Response frames
+	 * since they can be used only with security profiles.
+	 */
+	if (num_suites == 0 && !pqc_enabled &&
+	    !(key_mgmt & (WPA_KEY_MGMT_PQC_8021X |
+			  WPA_KEY_MGMT_FT_PQC_8021X))) {
 		wpa_printf(MSG_DEBUG, "Invalid key management type (%d).",
 			   key_mgmt);
 		return NULL;
@@ -411,7 +418,8 @@ int wpa_write_rsn_ie(struct wpa_auth_config *conf, u8 *buf, size_t len,
 	pos = rsne_write_data(buf, len, pos, conf->wpa_group,
 			      conf->rsn_pairwise, conf->wpa_key_mgmt,
 			      wpa_own_rsn_capab(conf, conf->ieee80211w), pmkid,
-			      conf->ieee80211w, conf->group_mgmt_cipher);
+			      conf->ieee80211w, conf->group_mgmt_cipher,
+			      conf->pqc_enabled);
 	if (!pos)
 		return -1;
 
@@ -441,7 +449,7 @@ static int wpa_write_rsne_override(struct wpa_auth_config *conf, u8 *buf,
 			      conf->rsn_override_key_mgmt,
 			      wpa_own_rsn_capab(conf, conf->rsn_override_mfp),
 			      NULL, conf->rsn_override_mfp,
-			      conf->group_mgmt_cipher);
+			      conf->group_mgmt_cipher, conf->pqc_enabled);
 	if (!pos)
 		return -1;
 
@@ -471,7 +479,7 @@ static int wpa_write_rsne_override_2(struct wpa_auth_config *conf, u8 *buf,
 			      conf->rsn_override_key_mgmt_2,
 			      wpa_own_rsn_capab(conf, conf->rsn_override_mfp_2),
 			      NULL, conf->rsn_override_mfp_2,
-			      conf->group_mgmt_cipher);
+			      conf->group_mgmt_cipher, conf->pqc_enabled);
 	if (!pos)
 		return -1;
 
@@ -499,7 +507,7 @@ int wpa_write_802_1x_rsne(struct wpa_authenticator *wpa_auth, u8 *buf,
 	pos = rsne_write_data(buf, len, pos, group_cipher,
 			      pairwise_cipher, akmp,
 			      wpa_own_rsn_capab(conf, conf->ieee80211w),
-			      pmkid, mfp, group_mgmt_cipher);
+			      pmkid, mfp, group_mgmt_cipher, conf->pqc_enabled);
 	if (!pos)
 		return -1;
 
@@ -535,7 +543,7 @@ int wpa_write_eppke_rsne(const u8 *wpa_ie, size_t wpa_ie_len,
 	}
 	pos = rsne_write_data(buf, len, pos, data.group_cipher, pairwise_cipher,
 			      akmp, data.capabilities, pmkid, mfp,
-			      data.mgmt_group_cipher);
+			      data.mgmt_group_cipher, false);
 	if (!pos)
 		return -1;
 
@@ -576,16 +584,16 @@ static u64 rsnxe_capab(struct wpa_auth_config *conf, int key_mgmt)
 	if (conf->spp_amsdu)
 		capab |= BIT(WLAN_RSNX_CAPAB_SPP_A_MSDU);
 #ifdef CONFIG_ENC_ASSOC
-	/* Per IEEE 802.11bi/D4.0, 12.16.7 (PMKSA caching privacy)
+	/* Per IEEE Std 802.11bi-2026, 12.16.7 (PMKSA caching privacy)
 	 * a STA that sets the PMKSA Caching Privacy Support
 	 * field in the RSNXE to 1 shall set the (Re)Association
 	 * Frame Encryption Support field in the RSNXE to 1.
 	 */
 	if (conf->assoc_frame_encryption ||
-	    conf->pmksa_caching_privacy) {
+	    conf->pmksa_caching_privacy)
 		capab |= BIT(WLAN_RSNX_CAPAB_ASSOC_FRAME_ENCRYPTION);
+	if (key_mgmt & WPA_KEY_MGMT_EPPKE)
 		capab |= BIT(WLAN_RSNX_CAPAB_KEK_IN_PASN);
-	}
 	if (conf->pmksa_caching_privacy)
 		capab |= BIT(WLAN_RSNX_CAPAB_PMKSA_CACHING_PRIVACY);
 	if (conf->eap_using_authentication_frames)
@@ -605,6 +613,7 @@ int wpa_write_rsnxe(struct wpa_auth_config *conf, u8 *buf, size_t len)
 	size_t flen;
 
 	capab = rsnxe_capab(conf, conf->wpa_key_mgmt);
+	capab &= conf->rsnxe_capab_mask;
 
 	if (!capab)
 		return 0; /* no supported extended RSN capabilities */
@@ -915,7 +924,8 @@ wpa_validate_wpa_ie(struct wpa_authenticator *wpa_auth,
 		    const u8 *rsnxe, size_t rsnxe_len,
 		    const u8 *mdie, size_t mdie_len,
 		    const u8 *owe_dh, size_t owe_dh_len,
-		    struct wpa_state_machine *assoc_sm, bool is_ml)
+		    struct wpa_state_machine *assoc_sm, bool is_ml,
+		    const struct security_profile_entry *security_profile)
 {
 	struct wpa_auth_config *conf = &wpa_auth->conf;
 	struct wpa_ie_data data;
@@ -1078,6 +1088,8 @@ wpa_validate_wpa_ie(struct wpa_authenticator *wpa_auth,
 			wpa_auth->conf.rsn_override_key_mgmt_2;
 	else if (sm->rsn_override)
 		key_mgmt = data.key_mgmt & wpa_auth->conf.rsn_override_key_mgmt;
+	else if (security_profile)
+		key_mgmt = data.key_mgmt & security_profile->key_mgmt;
 	else
 		key_mgmt = data.key_mgmt & wpa_auth->conf.wpa_key_mgmt;
 
@@ -1158,6 +1170,12 @@ wpa_validate_wpa_ie(struct wpa_authenticator *wpa_auth,
 	else if (key_mgmt & WPA_KEY_MGMT_EPPKE)
 		sm->wpa_key_mgmt = WPA_KEY_MGMT_EPPKE;
 #endif /* CONFIG_ENC_ASSOC */
+#ifdef CONFIG_PQC
+	else if (key_mgmt & WPA_KEY_MGMT_FT_PQC_8021X)
+		sm->wpa_key_mgmt = WPA_KEY_MGMT_FT_PQC_8021X;
+	else if (key_mgmt & WPA_KEY_MGMT_PQC_8021X)
+		sm->wpa_key_mgmt = WPA_KEY_MGMT_PQC_8021X;
+#endif /* CONFIG_PQC */
 	else
 		sm->wpa_key_mgmt = WPA_KEY_MGMT_PSK;
 
@@ -1167,6 +1185,9 @@ wpa_validate_wpa_ie(struct wpa_authenticator *wpa_auth,
 	else if (version == WPA_PROTO_RSN && sm->rsn_override)
 		ciphers = data.pairwise_cipher &
 			wpa_auth->conf.rsn_override_pairwise;
+	else if (version == WPA_PROTO_RSN && security_profile)
+		ciphers = data.pairwise_cipher &
+			security_profile->pairwise_cipher;
 	else if (version == WPA_PROTO_RSN)
 		ciphers = data.pairwise_cipher & wpa_auth->conf.rsn_pairwise;
 	else
@@ -1192,6 +1213,14 @@ wpa_validate_wpa_ie(struct wpa_authenticator *wpa_auth,
 				   "cipher %d", data.mgmt_group_cipher);
 			return WPA_INVALID_MGMT_GROUP_CIPHER;
 		}
+	}
+
+	/* All security profiles require MFP to be negotiated. Enforce this
+	 * regardless of the ieee80211w configuration parameter. */
+	if (security_profile && !(data.capabilities & WPA_CAPABILITY_MFPC)) {
+		wpa_printf(MSG_DEBUG,
+			   "STA used a security profile but did not enable MFP in RSNE");
+		return WPA_MGMT_FRAME_PROTECTION_VIOLATION;
 	}
 
 #ifdef CONFIG_SAE
@@ -1227,7 +1256,12 @@ wpa_validate_wpa_ie(struct wpa_authenticator *wpa_auth,
 				 wpa_auth->conf.ocv : 0);
 	}
 #endif /* CONFIG_OCV */
-	if (sm->rsn_override_2)
+	if (security_profile)
+		/* All security profiles require PMF regardless of the base
+		 * RSNE MFP configuration (e.g., WPA3-Personal Compatibility
+		 * Mode). */
+		ap_pmf_enabled = true;
+	else if (sm->rsn_override_2)
 		ap_pmf_enabled = conf->rsn_override_mfp_2 !=
 			NO_MGMT_FRAME_PROTECTION;
 	else if (sm->rsn_override)
@@ -1329,7 +1363,8 @@ wpa_validate_wpa_ie(struct wpa_authenticator *wpa_auth,
 	}
 #endif /* CONFIG_IEEE80211R_AP && CONFIG_FILS */
 
-	sm->pmksa = NULL;
+	if (!sm->epp || data.num_pmkid > 0)
+		sm->pmksa = NULL;
 	for (i = 0; i < data.num_pmkid; i++) {
 		struct rsn_pmksa_cache *pmksa = wpa_auth->pmksa;
 

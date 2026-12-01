@@ -1469,6 +1469,17 @@ struct wpa_driver_associate_params {
 	 * Request frame.
 	 */
 	bool okc_pmkid_in_assoc;
+
+	/**
+	 * security_profile_active - Whether Security Profile element is active
+	 *
+	 * This indicates when the Security Profile element (defined in IEEE
+	 * 802.11bn) functionality is enabled locally. Drivers that handle the
+	 * Security Profile element themselves (e.g., for driver-SME) can use
+	 * this flag to know whether to parse, validate, and apply the element
+	 * in case the target AP supports security profiles.
+	 */
+	bool security_profile_active;
 };
 
 enum hide_ssid {
@@ -2288,6 +2299,8 @@ struct nan_capa {
 #define WPA_DRIVER_FLAGS_NAN_SUPPORT_NDP		0x00000008
 /** Driver supports NAN beacon protection */
 #define WPA_DRIVER_FLAGS_NAN_SUPPORT_BEACON_PROT	0x00000010
+/** Driver supports NAN instant communication */
+#define WPA_DRIVER_FLAGS_NAN_SUPPORT_INSTANT_COMM	0x00000020
 	u32 drv_flags;
 	u8 num_radios;
 	u8 sched_chans;
@@ -2351,6 +2364,9 @@ struct wpa_driver_capa {
 #define WPA_DRIVER_CAPA_KEY_MGMT_CCKM		0x00400000
 #define WPA_DRIVER_CAPA_KEY_MGMT_SAE_EXT_KEY	0x01000000
 #define WPA_DRIVER_CAPA_KEY_MGMT_FT_SAE_EXT_KEY	0x02000000
+#define WPA_DRIVER_CAPA_KEY_MGMT_802_1X_SHA384	0x04000000
+#define WPA_DRIVER_CAPA_KEY_MGMT_802_1X_PQC	0x08000000
+#define WPA_DRIVER_CAPA_KEY_MGMT_FT_802_1X_PQC	0x10000000
 	/** Bitfield of supported key management suites */
 	unsigned int key_mgmt;
 	unsigned int key_mgmt_iftype[WPA_IF_MAX];
@@ -2610,6 +2626,9 @@ struct wpa_driver_capa {
 /** Driver supports adding OKC derived PMKID in (Re)Association Request frame */
 #define WPA_DRIVER_FLAGS2_OKC_PMKID_IN_ASSOC	0x0000004000000000ULL
 	u64 flags2;
+/** Driver supports Security Profile element (IEEE P802.11bn/D2.0, 9.4.2.369
+ * and 37.33) handling */
+#define WPA_DRIVER_FLAGS2_SECURITY_PROFILE      0x0000008000000000ULL
 
 #define FULL_AP_CLIENT_STATE_SUPP(drv_flags) \
 	(drv_flags & WPA_DRIVER_FLAGS_FULL_AP_CLIENT_STATE)
@@ -2778,6 +2797,10 @@ struct wpa_driver_capa {
 		bool pd_support;
 	} ranging_type;
 
+	/* Maximum length of an MMPDU on the RX path. 0 indicates that this is
+	 * unknown */
+	size_t max_mmpdu_len_rx;
+
 #ifdef CONFIG_NAN
 	struct nan_capa nan_capa;
 #endif /* CONFIG_NAN */
@@ -2811,6 +2834,18 @@ enum guard_interval {
 #define STA_DRV_DATA_RX_HE_DCM BIT(15)
 #define STA_DRV_DATA_TX_HE_GI BIT(16)
 #define STA_DRV_DATA_RX_HE_GI BIT(17)
+
+/**
+ * struct hostap_sta_link_driver_data - Statistics of one link of an MLD STA
+ */
+struct hostap_sta_link_driver_data {
+	unsigned long rx_packets, tx_packets;
+	unsigned long current_tx_rate; /* in kbps */
+	unsigned long current_rx_rate; /* in kbps */
+	unsigned long tx_retry_count;
+	unsigned long tx_retry_failed;
+	int signal; /* dBm */
+};
 
 struct hostap_sta_driver_data {
 	unsigned long rx_packets, tx_packets;
@@ -2850,6 +2885,9 @@ struct hostap_sta_driver_data {
 	s8 avg_ack_signal; /* dBm */
 	enum guard_interval rx_guard_interval, tx_guard_interval;
 	u8 rx_dcm, tx_dcm;
+	u16 valid_links;
+	unsigned long link_inactive_msec[MAX_NUM_MLD_LINKS];
+	struct hostap_sta_link_driver_data links[MAX_NUM_MLD_LINKS];
 };
 
 struct hostapd_sta_add_params {
@@ -3465,6 +3503,7 @@ struct nan_band_config {
  * @master_pref: Master preference for the cluster
  * @dual_band: Dual band operation enabled
  * @enable_dw_notif: Enable discovery window notifications
+ * @instant_comm: Enable NAN instant communication mode
  * @cluster_id: Cluster ID for the NAN cluster
  * @scan_period: Period for NAN scan in seconds
  * @scan_dwell_time: Dwell time for NAN scan in TUs per channel
@@ -3480,6 +3519,7 @@ struct nan_cluster_config {
 	u8 master_pref;
 	u8 dual_band;
 	bool enable_dw_notif;
+	bool instant_comm;
 
 	u8 cluster_id[ETH_ALEN];
 	u16 scan_period;
@@ -4221,6 +4261,30 @@ struct wpa_driver_ops {
 			     const u8 *addr);
 
 	/**
+	 * read_all_sta_data - Fetch the data of all stations
+	 * @priv: Private driver interface data
+	 * @cb: Callback function, called once for each station
+	 * @ctx: Context pointer for the callback function
+	 * Returns: 0 on success, negative value on failure
+	 *
+	 * This is an optional function to fetch with a single request what
+	 * read_sta_data() returns for each station of the BSS; for an AP MLD,
+	 * that is the stations of all its links. A station on an AP_VLAN
+	 * interface is not included; read_sta_data() needs to be used for it.
+	 * If the request fails, the callback function may already have been
+	 * called for some of the stations.
+	 *
+	 * The data is valid only for the duration of the callback function,
+	 * which may be called while the response from the driver is still being
+	 * received and thus must not call driver operations.
+	 */
+	int (*read_all_sta_data)(void *priv,
+				 void (*cb)(void *ctx, const u8 *addr,
+					    const struct hostap_sta_driver_data
+					    *data),
+				 void *ctx);
+
+	/**
 	 * tx_control_port - Send a frame over the 802.1X controlled port
 	 * @priv: Private driver interface data
 	 * @dest: Destination MAC address
@@ -4549,15 +4613,23 @@ struct wpa_driver_ops {
 	 * set_wds_sta - Bind a station into a 4-address WDS (AP only)
 	 * @priv: Private driver interface data
 	 * @addr: MAC address of the associated station
-	 * @aid: Association ID
+	 * @ifname_id: Interface name identifier - Association ID for non-MLO,
+	 *	or MLD-wide unique identifier for MLO WDS stations.
+	 *	Used to generate unique WDS interface names (e.g., wlan0.sta%d).
 	 * @val: 1 = bind to 4-address WDS; 0 = unbind
 	 * @bridge_ifname: Bridge interface to use for the WDS station or %NULL
 	 *	to indicate that bridge is not to be used
 	 * @ifname_wds: Buffer to return the interface name for the new WDS
 	 *	station or %NULL to indicate name is not returned.
 	 * Returns: 0 on success, -1 on failure
+	 *
+	 * Note: The ifname_id parameter is used for generating unique interface
+	 * names and is not directly related to the 802.11 protocol Association
+	 * ID in the MLO WDS case. For MLO WDS stations, a separate MLD-wide
+	 * identifier is allocated to ensure unique interface names across all
+	 * affiliated APs.
 	 */
-	int (*set_wds_sta)(void *priv, const u8 *addr, int aid, int val,
+	int (*set_wds_sta)(void *priv, const u8 *addr, int ifname_id, int val,
 			   const char *bridge_ifname, char *ifname_wds);
 
 	/**
@@ -4965,6 +5037,7 @@ struct wpa_driver_ops {
 	 * @kck: Current KCK
 	 * @kck_len: KCK length in octets
 	 * @replay_ctr: Current EAPOL-Key Replay Counter
+	 * @key_mgmt: Selected key management suite
 	 *
 	 * This optional function can be used to provide information for the
 	 * driver/firmware to process EAPOL-Key frames in Group Key Handshake
@@ -4972,7 +5045,7 @@ struct wpa_driver_ops {
 	 */
 	void (*set_rekey_info)(void *priv, const u8 *kek, size_t kek_len,
 			       const u8 *kck, size_t kck_len,
-			       const u8 *replay_ctr);
+			       const u8 *replay_ctr, int key_mgmt);
 
 	/**
 	 * sta_assoc - Station association indication
@@ -6713,6 +6786,46 @@ enum wpa_event_type {
 	 * measurement session identified by the cookie has ended.
 	 */
 	EVENT_PEER_MEASUREMENT_COMPLETE,
+
+	/**
+	 * EVENT_ROAM_STATUS - Roam authentication status from the firmware
+	 *
+	 * Used by drivers that offload (re)association for a roam to the AP
+	 * with which the station is already associated (e.g., an FT initial
+	 * mobility domain association), but leave the EAPOL 4-way handshake
+	 * for wpa_supplicant to handle. Since the Key Replay Counter state
+	 * may have been reset by an earlier FT protocol roam, an EAPOL-Key
+	 * message 1 for the new association arriving before the roam
+	 * indication cannot otherwise be reliably distinguished from a PTK
+	 * rekeying message on the existing association.
+	 *
+	 * This event indicates that IEEE 802.11 authentication with the target
+	 * AP has completed (action ROAM_AUTH_STATUS_ACTION_AUTH_DONE), so that
+	 * EAPOL frame processing can be deferred until the roam indication
+	 * arrives, or that a roam attempt has been aborted after a previous
+	 * AUTH_DONE (action ROAM_AUTH_STATUS_ACTION_ROAM_ABORT). The event
+	 * data is struct roam_auth_status. Acknowledging AUTH_DONE to the
+	 * driver/firmware is handled internally within the driver wrapper and
+	 * is not exposed through this event interface.
+	 */
+	EVENT_ROAM_STATUS,
+};
+
+
+/**
+ * enum roam_auth_status_action - Action values for EVENT_ROAM_STATUS
+ *
+ * @ROAM_AUTH_STATUS_ACTION_AUTH_DONE: IEEE 802.11 authentication with the
+ *	target AP has completed for a roam for which wpa_supplicant handles the
+ *	EAPOL exchange. EAPOL frames for the new association need to be
+ *	deferred until the matching roam indication is processed.
+ * @ROAM_AUTH_STATUS_ACTION_ROAM_ABORT: The roam attempt for which
+ *	AUTH_DONE was most recently indicated has been aborted; any deferred
+ *	EAPOL frame needs to be discarded.
+ */
+enum roam_auth_status_action {
+	ROAM_AUTH_STATUS_ACTION_AUTH_DONE = 0,
+	ROAM_AUTH_STATUS_ACTION_ROAM_ABORT = 1,
 };
 
 
@@ -7836,6 +7949,18 @@ union wpa_event_data {
 	struct peer_measurement_complete {
 		u64 cookie;
 	} peer_measurement_complete;
+
+	/**
+	 * struct roam_auth_status - Data for EVENT_ROAM_STATUS
+	 * @action: Action value from enum roam_auth_status_action
+	 * @bssid: BSSID of the target AP
+	 * @ap_mld_addr: AP MLD address (all zeros if not an ML connection)
+	 */
+	struct roam_auth_status {
+		enum roam_auth_status_action action;
+		u8 bssid[ETH_ALEN];
+		u8 ap_mld_addr[ETH_ALEN];
+	} roam_auth_status;
 };
 
 /**

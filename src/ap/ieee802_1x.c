@@ -38,6 +38,7 @@
 #include "ieee802_11.h"
 #include "ieee802_1x.h"
 #include "wpa_auth_kay.h"
+#include "wifi_stats.h"
 
 
 #ifdef CONFIG_HS20
@@ -500,7 +501,7 @@ static int add_common_radius_sta_attr(struct hostapd_data *hapd,
 				      struct sta_info *sta,
 				      struct radius_msg *msg)
 {
-	char buf[128];
+	char buf[WIFI_STATS_MAX_CONNECT_INFO_LEN + 1];
 
 	if (!hostapd_config_get_radius_attr(req_attr,
 					    RADIUS_ATTR_SERVICE_TYPE) &&
@@ -530,7 +531,7 @@ static int add_common_radius_sta_attr(struct hostapd_data *hapd,
 	if (sta->flags & WLAN_STA_PREAUTH) {
 		os_strlcpy(buf, "IEEE 802.11i Pre-Authentication",
 			   sizeof(buf));
-	} else {
+	} else if (wifi_stats_connect_info(hapd, sta, buf, sizeof(buf)) < 0) {
 		os_snprintf(buf, sizeof(buf), "CONNECT %d%sMbps %s",
 			    radius_sta_rate(hapd, sta) / 2,
 			    (radius_sta_rate(hapd, sta) & 1) ? ".5" : "",
@@ -1380,11 +1381,6 @@ void ieee802_1x_new_station(struct hostapd_data *hapd, struct sta_info *sta)
 	if (sta->auth_alg == WLAN_AUTH_802_1X) {
 		wpa_printf(MSG_DEBUG,
 			   "IEEE 802.1X: Ignore STA - EAP in Authentication frames");
-		/*
-		 * Clear any possible EAPOL authenticator state to support
-		 * reassociation change from WPA-EAP to PSK.
-		 */
-		ieee802_1x_free_station(hapd, sta);
 		return;
 	}
 #endif /* CONFIG_IEEE8021X_AUTH */
@@ -1392,6 +1388,9 @@ void ieee802_1x_new_station(struct hostapd_data *hapd, struct sta_info *sta)
 	key_mgmt = wpa_auth_sta_key_mgmt(sta->wpa_sm);
 	if (key_mgmt != -1 &&
 	    (wpa_key_mgmt_wpa_psk(key_mgmt) || key_mgmt == WPA_KEY_MGMT_OWE ||
+#ifdef CONFIG_ENC_ASSOC
+	     key_mgmt == WPA_KEY_MGMT_EPPKE ||
+#endif /* CONFIG_ENC_ASSOC */
 	     key_mgmt == WPA_KEY_MGMT_DPP)) {
 		wpa_printf(MSG_DEBUG, "IEEE 802.1X: Ignore STA - using PSK");
 		/*
@@ -1414,6 +1413,11 @@ void ieee802_1x_new_station(struct hostapd_data *hapd, struct sta_info *sta)
 			return;
 		}
 		reassoc = 0;
+	} else {
+		hostapd_logger(hapd, sta->addr, HOSTAPD_MODULE_IEEE8021X,
+			       HOSTAPD_LEVEL_DEBUG, "restart authentication");
+		eapol_auth_restart_sm(sta->eapol_sm);
+
 	}
 
 #ifdef CONFIG_WPS
@@ -1578,8 +1582,6 @@ static void ieee802_1x_decapsulate_radius(struct hostapd_data *hapd,
 	hdr = wpabuf_head(eap);
 	switch (hdr->code) {
 	case EAP_CODE_REQUEST:
-		if (eap_type >= 0)
-			sm->eap_type_authsrv = eap_type;
 		os_snprintf(buf, sizeof(buf), "EAP-Request-%s (%d)",
 			    eap_server_get_name(0, eap_type), eap_type);
 		break;
@@ -2340,7 +2342,7 @@ static void ieee802_1x_eapol_send(void *ctx, void *sta_ctx, u8 type,
 #endif /* CONFIG_WPS */
 
 #ifdef CONFIG_IEEE8021X_AUTH
-	if (sta->epp_sta && hapd->send_eap_req) {
+	if (sta->epp_sta && !sta->epp_eap_done && hapd->send_eap_req) {
 		hapd->send_eap_req(hapd, sta, type,
 				   sta->eap_auth_data.auth_transaction + 1,
 				   WLAN_STATUS_SUCCESS, NULL, data, datalen);
@@ -3002,7 +3004,11 @@ int ieee802_1x_get_mib_sta(struct hostapd_data *hapd, struct sta_info *sta,
 		id = eap_get_identity(sm->eap, &id_len);
 		if (id)
 			identity_buf = dup_binstr(id, id_len);
+	} else if (sm->eap && sm->identity) {
+		identity_buf = dup_binstr(sm->identity,
+					  sm->identity_len);
 	}
+
 	ret = os_snprintf(buf + len, buflen - len,
 			  /* TODO: dot1xAuthSessionOctetsRx */
 			  /* TODO: dot1xAuthSessionOctetsTx */
@@ -3018,8 +3024,7 @@ int ieee802_1x_get_mib_sta(struct hostapd_data *hapd, struct sta_info *sta,
 				   wpa_auth_sta_key_mgmt(sta->wpa_sm))) ?
 			  1 : 2,
 			  (unsigned int) diff.sec,
-			  sm->identity ? (char *) sm->identity :
-					 (identity_buf ? identity_buf : "N/A"));
+			  identity_buf ? identity_buf : "N/A");
 	os_free(identity_buf);
 	if (os_snprintf_error(buflen - len, ret))
 		return len;
@@ -3137,13 +3142,3 @@ static bool ieee802_1x_finished(struct hostapd_data *hapd,
 
 	return false;
 }
-
-
-#ifdef CONFIG_IEEE8021X_AUTH
-void ieee802_1x_eapol_sm_set_port_enabled(struct eapol_state_machine *sm,
-					  bool value)
-{
-	if (sm && sm->eap_if)
-		sm->eap_if->portEnabled = value;
-}
-#endif /* CONFIG_IEEE8021X_AUTH */

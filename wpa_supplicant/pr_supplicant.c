@@ -24,9 +24,14 @@
 static void wpas_pr_pasn_timeout(void *eloop_ctx, void *timeout_ctx);
 static void wpas_pr_pasn_roc_total_timeout(void *eloop_ctx, void *timeout_ctx);
 static void wpas_pr_pasn_auth_work_done(struct wpa_supplicant *wpa_s);
+static void wpas_pr_pasn_auth_retry_timeout(void *eloop_ctx, void *timeout_ctx);
 
 /* Total listen window (ms) for the PASN responder ROC */
-#define PR_PASN_RESPONDER_ROC_DURATION 5000
+#define PR_PASN_RESPONDER_ROC_DURATION 10000
+/* Initiator PASN authentication timeout (s) */
+#define PR_PASN_AUTH_TIMEOUT           10
+/* Retry interval (ms) for unacked PASN Authentication frame 1 */
+#define PR_PASN_AUTH1_RETRY_INTERVAL_MS 100
 #endif /* CONFIG_PASN */
 
 
@@ -78,27 +83,43 @@ static bool
 wpas_pr_edca_is_valid_op_class(u32 bw_bitmap, u32 preamble_bitmap,
 			       const struct oper_class_map *op_class_map)
 {
+	bool is_24ghz, is_5ghz;
+
 	if (!op_class_map)
 		return false;
 
+	/* VHT is only valid on 5 GHz. HT is valid on 2.4 and 5 GHz. */
+	is_24ghz = op_class_map->mode == HOSTAPD_MODE_IEEE80211G;
+	is_5ghz = op_class_map->mode == HOSTAPD_MODE_IEEE80211A &&
+		!is_6ghz_op_class(op_class_map->op_class);
+
 	switch (op_class_map->bw) {
 	case BW20:
-		return !!(bw_bitmap & BIT(WPA_PR_CHAN_WIDTH_20)) &&
+		/* EDCA has VHT20, but no HT20 format-and-bandwidth value. */
+		return is_5ghz &&
+			!!(bw_bitmap & BIT(WPA_PR_CHAN_WIDTH_20)) &&
 			!!(preamble_bitmap & BIT(WPA_PR_PREAMBLE_VHT));
 	case BW40PLUS:
 	case BW40MINUS:
 	case BW40:
-		return !!(bw_bitmap & BIT(WPA_PR_CHAN_WIDTH_40)) &&
+		if (!(bw_bitmap & BIT(WPA_PR_CHAN_WIDTH_40)))
+			return false;
+		if (is_24ghz)
+			return !!(preamble_bitmap & BIT(WPA_PR_PREAMBLE_HT));
+		return is_5ghz &&
 			!!(preamble_bitmap & (BIT(WPA_PR_PREAMBLE_VHT) |
 					      BIT(WPA_PR_PREAMBLE_HT)));
 	case BW80:
-		return !!(bw_bitmap & BIT(WPA_PR_CHAN_WIDTH_80)) &&
+		return is_5ghz &&
+			!!(bw_bitmap & BIT(WPA_PR_CHAN_WIDTH_80)) &&
 			!!(preamble_bitmap & BIT(WPA_PR_PREAMBLE_VHT));
 	case BW80P80:
-		return !!(bw_bitmap & BIT(WPA_PR_CHAN_WIDTH_80P80)) &&
+		return is_5ghz &&
+			!!(bw_bitmap & BIT(WPA_PR_CHAN_WIDTH_80P80)) &&
 			!!(preamble_bitmap & BIT(WPA_PR_PREAMBLE_VHT));
 	case BW160:
-		return !!(bw_bitmap & BIT(WPA_PR_CHAN_WIDTH_160)) &&
+		return is_5ghz &&
+			!!(bw_bitmap & BIT(WPA_PR_CHAN_WIDTH_160)) &&
 			!!(preamble_bitmap & BIT(WPA_PR_PREAMBLE_VHT));
 	default:
 		return false;
@@ -218,8 +239,46 @@ static int wpas_pr_op_class_to_chan_params(u8 op_class, u8 op_channel,
 	*center_freq1 = control_freq + half_bw - block_pos * 20;
 	*channel_width = bw;
 
-	wpa_printf(MSG_DEBUG, "PR: op_class=%u ch=%u -> freq=%d cf1=%u bw=%d",
+	wpa_printf(MSG_EXCESSIVE,
+		   "PR: op_class=%u ch=%u -> freq=%d cf1=%u bw=%d",
 		   op_class, op_channel, control_freq, *center_freq1, bw);
+
+	return 0;
+}
+
+
+/*
+ * Return 1 if any 20 MHz subchannel is radar-marked, 0 if none are, or -1
+ * if the operating class/channel geometry cannot be determined.
+ */
+static int wpas_pr_check_channel_radar(struct wpa_supplicant *wpa_s,
+				       u8 op_class, u8 op_channel)
+{
+	u32 center_freq1, center_freq2;
+	u16 channel_width;
+	int first_freq, i;
+
+	if (wpas_pr_op_class_to_chan_params(op_class, op_channel,
+					    &center_freq1, &center_freq2,
+					    &channel_width) < 0)
+		return -1;
+
+	switch (channel_width) {
+	case 20:
+	case 40:
+	case 80:
+	case 160:
+		break;
+	default:
+		return -1;
+	}
+
+	first_freq = (int) center_freq1 - channel_width / 2 + 10;
+	for (i = 0; i < channel_width / 20; i++) {
+		if (ieee80211_is_dfs(first_freq + i * 20, wpa_s->hw.modes,
+				     wpa_s->hw.num_modes))
+			return 1;
+	}
 
 	return 0;
 }
@@ -257,8 +316,9 @@ wpas_pr_setup_edca_channels(struct wpa_supplicant *wpa_s,
 				ch = 149;
 
 			res = verify_channel(mode, o->op_class, ch, o->bw);
-
-			if (res == ALLOWED) {
+			if (res == ALLOWED &&
+			    wpas_pr_check_channel_radar(wpa_s, o->op_class,
+							ch) == 0) {
 				if (!op) {
 					if (cla == PR_MAX_OP_CLASSES)
 						continue;
@@ -318,8 +378,9 @@ wpas_pr_setup_ntb_channels(struct wpa_supplicant *wpa_s,
 				ch = 149;
 
 			res = verify_channel(mode, o->op_class, ch, o->bw);
-
-			if (res == ALLOWED) {
+			if (res == ALLOWED &&
+			    wpas_pr_check_channel_radar(wpa_s, o->op_class,
+							ch) == 0) {
 				if (!op) {
 					if (cla == PR_MAX_OP_CLASSES)
 						continue;
@@ -530,11 +591,26 @@ static void wpas_pr_ranging_params(void *ctx, const u8 *dev_addr,
 				   u8 self_format_bw, u8 peer_format_bw)
 {
 	struct wpa_supplicant *wpa_s = ctx;
+	const struct oper_class_map *op;
 	int bw, format_bw, freq;
 
 	bw = op_class_to_bandwidth(op_class);
-	format_bw = self_format_bw < peer_format_bw ?
-		self_format_bw : peer_format_bw;
+	op = get_oper_class(NULL, op_class);
+
+	/*
+	 * The operating class/channel list does not carry a preamble per entry.
+	 * For 2.4 GHz EDCA, the only supported format is HT40; both peers
+	 * advertised the channel only if their HT40 ranging capability allowed
+	 * it.
+	 */
+	if ((protocol_type & PR_EDCA_BASED_RANGING) && op &&
+	    op->mode == HOSTAPD_MODE_IEEE80211G &&
+	    (op->bw == BW40PLUS || op->bw == BW40MINUS))
+		format_bw = EDCA_FORMAT_AND_BW_HT40;
+	else
+		format_bw = self_format_bw < peer_format_bw ?
+			self_format_bw : peer_format_bw;
+
 	freq = ieee80211_chan_to_freq(NULL, op_class, op_channel);
 
 	wpas_notify_pr_ranging_params(wpa_s, dev_addr, peer_addr, ranging_role,
@@ -673,6 +749,8 @@ int wpas_pr_init(struct wpa_global *global, struct wpa_supplicant *wpa_s,
 	pr.pd_preamble_bitmap = capa->pd_preambles;
 	pr.max_rx_antenna = capa->max_rx_antenna;
 	pr.max_tx_antenna = capa->max_tx_antenna;
+	pr.support_6ghz = capa->support_6ghz &&
+		wpas_is_6ghz_supported(wpa_s, true);
 
 	wpas_pr_setup_edca_channels(wpa_s, &pr.edca_channels,
 				    capa->pd_bandwidths,
@@ -702,8 +780,6 @@ int wpas_pr_init(struct wpa_global *global, struct wpa_supplicant *wpa_s,
 	pr.pr_max_peer_rsta_role = capa->rsta.max_peers;
 	pr.max_ftms_per_burst = capa->max_ftms_per_burst;
 
-	pr.support_6ghz = capa->support_6ghz;
-
 	pr.pasn_send_mgmt = wpas_pr_pasn_send_mgmt;
 	pr.negotiation_started = wpas_pr_pasn_negotiation_started;
 	pr.pasn_result = wpas_pr_pasn_result;
@@ -718,7 +794,10 @@ int wpas_pr_init(struct wpa_global *global, struct wpa_supplicant *wpa_s,
 				   capa->pd_bandwidths, capa->pd_preambles,
 				   pr.support_6ghz);
 
-	if (wpa_s->conf->country[0] && wpa_s->conf->country[1]) {
+	if (wpa_s->device_country[0] && wpa_s->device_country[1]) {
+		os_memcpy(pr.country, wpa_s->device_country, 2);
+		pr.country[2] = 0x04;
+	} else if (wpa_s->conf->country[0] && wpa_s->conf->country[1]) {
 		os_memcpy(pr.country, wpa_s->conf->country, 2);
 		pr.country[2] = 0x04;
 	} else {
@@ -765,6 +844,46 @@ int wpas_pr_init(struct wpa_global *global, struct wpa_supplicant *wpa_s,
 }
 
 
+void wpas_pr_update_channel_list(struct wpa_supplicant *wpa_s)
+{
+	struct pr_data *pr;
+
+	if (!wpa_s->global || !wpa_s->global->pr)
+		return;
+
+	pr = wpa_s->global->pr;
+	if (!pr->cfg)
+		return;
+
+	wpa_s->is_6ghz_enabled = wpas_is_6ghz_supported(wpa_s, true);
+	pr->cfg->support_6ghz = wpa_s->support_6ghz && wpa_s->is_6ghz_enabled;
+
+	if (wpa_s->device_country[0] && wpa_s->device_country[1]) {
+		os_memcpy(pr->cfg->country, wpa_s->device_country, 2);
+		pr->cfg->country[2] = 0x04;
+	} else if (wpa_s->conf->country[0] && wpa_s->conf->country[1]) {
+		os_memcpy(pr->cfg->country, wpa_s->conf->country, 2);
+		pr->cfg->country[2] = 0x04;
+	}
+
+	wpa_printf(MSG_DEBUG,
+		   "PR: Update channel list (support_6ghz=%d, country=%.2s)",
+		   pr->cfg->support_6ghz, pr->cfg->country);
+
+	os_memset(&pr->cfg->edca_channels, 0, sizeof(pr->cfg->edca_channels));
+	wpas_pr_setup_edca_channels(wpa_s, &pr->cfg->edca_channels,
+				    pr->cfg->pd_format_bw_bitmap,
+				    pr->cfg->pd_preamble_bitmap,
+				    pr->cfg->support_6ghz);
+
+	os_memset(&pr->cfg->ntb_channels, 0, sizeof(pr->cfg->ntb_channels));
+	wpas_pr_setup_ntb_channels(wpa_s, &pr->cfg->ntb_channels,
+				   pr->cfg->pd_format_bw_bitmap,
+				   pr->cfg->pd_preamble_bitmap,
+				   pr->cfg->support_6ghz);
+}
+
+
 void wpas_pr_flush(struct wpa_supplicant *wpa_s)
 {
 	struct pr_data *pr = wpa_s->global->pr;
@@ -784,6 +903,7 @@ void wpas_pr_deinit(struct wpa_supplicant *wpa_s)
 #ifdef CONFIG_PASN
 	eloop_cancel_timeout(wpas_pr_pasn_timeout, wpa_s, NULL);
 	eloop_cancel_timeout(wpas_pr_pasn_roc_total_timeout, wpa_s, NULL);
+	eloop_cancel_timeout(wpas_pr_pasn_auth_retry_timeout, wpa_s, NULL);
 #endif /* CONFIG_PASN */
 	eloop_cancel_timeout(wpas_pr_ranging_session_timeout, wpa_s, NULL);
 }
@@ -1012,6 +1132,7 @@ static void wpas_pr_pasn_auth_work_done(struct wpa_supplicant *wpa_s)
 	wpa_s->pr_pasn_auth_work->ctx = NULL;
 	radio_work_done(wpa_s->pr_pasn_auth_work);
 	wpa_s->pr_pasn_auth_work = NULL;
+	eloop_cancel_timeout(wpas_pr_pasn_auth_retry_timeout, wpa_s, NULL);
 }
 
 
@@ -1133,6 +1254,8 @@ static void wpas_pr_pasn_roc_start_cb(struct wpa_radio_work *work, int deinit)
 			   "PR PASN: Failed to start ROC for responder");
 		wpas_pr_pasn_roc_work_done(wpa_s);
 		wpas_pr_pasn_abort_responder(wpa_s);
+		wpas_notify_pr_ranging_terminated(wpa_s,
+						  PR_SESSION_END_NEG_FAILED);
 		return;
 	}
 
@@ -1155,6 +1278,11 @@ static void wpas_pr_schedule_responder_roc(struct wpa_supplicant *wpa_s,
 		goto fail;
 	}
 	rwork->freq = freq;
+
+	if (wpa_s->pr_responder_mode &&
+	    !is_zero_ether_addr(wpa_s->pr_responder_src_addr))
+		os_memcpy(rwork->src_addr, wpa_s->pr_responder_src_addr,
+			  ETH_ALEN);
 
 	if (!radio_add_work(wpa_s, freq, "pr-pasn-roc", 0,
 			    wpas_pr_pasn_roc_start_cb, rwork)) {
@@ -1200,6 +1328,8 @@ static void wpas_pr_pasn_timeout(void *eloop_ctx, void *timeout_ctx)
 {
 	struct wpa_supplicant *wpa_s = eloop_ctx;
 
+	eloop_cancel_timeout(wpas_pr_pasn_auth_retry_timeout, wpa_s, NULL);
+
 	if (wpa_s->pr_pasn_auth_work) {
 		wpas_pr_pasn_cancel_auth_work(wpa_s);
 		wpa_s->pr_pasn_auth_work = NULL;
@@ -1229,8 +1359,12 @@ static void wpas_pr_pasn_auth_start_cb(struct wpa_radio_work *work, int deinit)
 	const u8 *peer_addr = NULL;
 
 	if (deinit) {
-		if (!work->started)
+		if (work->started) {
 			eloop_cancel_timeout(wpas_pr_pasn_timeout, wpa_s, NULL);
+			eloop_cancel_timeout(wpas_pr_pasn_auth_retry_timeout,
+					     wpa_s, NULL);
+			wpa_s->pr_pasn_auth_work = NULL;
+		}
 
 		wpas_pr_pasn_free_auth_work(awork);
 		work->ctx = NULL;
@@ -1250,7 +1384,8 @@ static void wpas_pr_pasn_auth_start_cb(struct wpa_radio_work *work, int deinit)
 	}
 
 	eloop_cancel_timeout(wpas_pr_pasn_timeout, wpa_s, NULL);
-	eloop_register_timeout(2, 0, wpas_pr_pasn_timeout, wpa_s, NULL);
+	eloop_register_timeout(PR_PASN_AUTH_TIMEOUT, 0, wpas_pr_pasn_timeout,
+			       wpa_s, NULL);
 	wpa_s->pr_pasn_auth_work = work;
 	return;
 
@@ -1628,11 +1763,35 @@ int wpas_pr_pasn_auth_tx_status(struct wpa_supplicant *wpa_s, const u8 *data,
 				size_t data_len, bool acked)
 {
 	struct pr_data *pr = wpa_s->global->pr;
+	int ret;
 
 	if (!wpa_s->pr_pasn_auth_work && is_zero_ether_addr(wpa_s->pd_addr))
 		return -1;
 
-	return pr_pasn_auth_tx_status(pr, data, data_len, acked);
+	ret = pr_pasn_auth_tx_status(pr, data, data_len, acked);
+	if (ret == 2) {
+		eloop_cancel_timeout(wpas_pr_pasn_auth_retry_timeout, wpa_s,
+				     NULL);
+		eloop_register_timeout(0,
+				       PR_PASN_AUTH1_RETRY_INTERVAL_MS * 1000,
+				       wpas_pr_pasn_auth_retry_timeout,
+				       wpa_s, NULL);
+		return 0;
+	}
+
+	return ret;
+}
+
+
+static void wpas_pr_pasn_auth_retry_timeout(void *eloop_ctx, void *timeout_ctx)
+{
+	struct wpa_supplicant *wpa_s = eloop_ctx;
+	struct pr_data *pr = wpa_s->global->pr;
+
+	if (!pr || !pr->pr_pasn_params)
+		return;
+
+	pr_pasn_auth_retransmit(pr, pr->pr_pasn_params->peer_addr);
 }
 
 
@@ -1757,6 +1916,7 @@ void wpas_pr_abort_ranging(struct wpa_supplicant *wpa_s)
 	/* Stop PD wdev and cleanup all ranging resources */
 	wpas_pr_pd_stop(wpa_s);
 
+	eloop_cancel_timeout(wpas_pr_pasn_auth_retry_timeout, wpa_s, NULL);
 	/* Free ranging params so a new session can be started */
 	wpas_pr_clear_ranging_params(pr);
 	wpas_notify_pr_ranging_terminated(wpa_s, PR_SESSION_END_USER_ABORT);

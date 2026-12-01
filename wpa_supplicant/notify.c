@@ -20,6 +20,7 @@
 #include "dbus/dbus_new.h"
 #include "rsn_supp/wpa.h"
 #include "rsn_supp/pmksa_cache.h"
+#include "eapol_supp/eapol_supp_sm.h"
 #include "fst/fst.h"
 #include "crypto/tls.h"
 #include "bss.h"
@@ -412,8 +413,11 @@ void wpas_notify_network_removed(struct wpa_supplicant *wpa_s,
 		wpa_s->next_ssid = NULL;
 	if (wpa_s->last_ssid == ssid)
 		wpa_s->last_ssid = NULL;
-	if (wpa_s->current_ssid == ssid)
+	if (wpa_s->current_ssid == ssid) {
 		wpa_s->current_ssid = NULL;
+		wpa_sm_set_config(wpa_s->wpa, NULL);
+		eapol_sm_notify_config(wpa_s->eapol, NULL, NULL);
+	}
 	if (wpa_s->ml_connect_probe_ssid == ssid) {
 		wpa_s->ml_connect_probe_ssid = NULL;
 		wpa_s->ml_connect_probe_bss = NULL;
@@ -1105,6 +1109,12 @@ void wpas_notify_nan_discovery_result(struct wpa_supplicant *wpa_s,
 {
 	char *ssi_hex, *pmkid_hex = NULL;
 	char *cipher_suites_str = NULL;
+	char proxied[100];
+	char max_ssi[30];
+	const char *locale;
+	const char *vendor;
+	const char *model;
+	const char *pname;
 
 	ssi_hex = os_zalloc(2 * res->ssi_len + 1);
 	if (!ssi_hex)
@@ -1156,10 +1166,27 @@ void wpas_notify_nan_discovery_result(struct wpa_supplicant *wpa_s,
 		}
 	}
 err:
+	locale = res->psi_locale ? res->psi_locale : "";
+	vendor = res->psi_vendor_name ? res->psi_vendor_name : "";
+	model = res->psi_model_name ? res->psi_model_name : "";
+	pname = res->psi_pairing_name ? res->psi_pairing_name : "";
+
+	if (res->orig_addr)
+		os_snprintf(proxied, sizeof(proxied),
+			    " orig_nmi=" MACSTR " proxied",
+			    MAC2STR(res->orig_addr));
+	else
+		proxied[0] = '\0';
+
+	if (res->peer_max_ssi_len)
+		os_snprintf(max_ssi, sizeof(max_ssi), " max_ssi_len=%u",
+			    res->peer_max_ssi_len);
+	else
+		max_ssi[0] = '\0';
 
 	wpa_msg_global(wpa_s, MSG_INFO, NAN_DISCOVERY_RESULT
 		       "subscribe_id=%d publish_id=%d address=" MACSTR
-		       " fsd=%d fsd_gas=%d srv_proto_type=%u ssi=%s%s%s%s%s pairing_setup_supp=%d npk_nik_caching_supp=%d pbm=0x%04x data_path=%d",
+		       " fsd=%d fsd_gas=%d srv_proto_type=%u ssi=%s%s%s%s%s pairing_setup_supp=%d npk_nik_caching_supp=%d pbm=0x%04x data_path=%d%s%s%s%s%s%s%s%s%s%s",
 		       res->subscribe_id, res->peer_publish_id,
 		       MAC2STR(res->peer_addr),
 		       res->fsd, res->fsd_gas, res->srv_proto_type, ssi_hex,
@@ -1168,7 +1195,11 @@ err:
 		       cipher_suites_str ? " cipher_suites=" : "",
 		       cipher_suites_str ? cipher_suites_str : "",
 		       res->pairing_setup_supp, res->npk_nik_caching_supp,
-		       res->pbm, res->data_path);
+		       res->pbm, res->data_path, proxied, max_ssi,
+		       res->psi_locale ? " locale=" : "", locale,
+		       res->psi_vendor_name ? " vendorName=" : "", vendor,
+		       res->psi_model_name ? " modelName=" : "", model,
+		       res->psi_pairing_name ? " pairingName=" : "", pname);
 	os_free(ssi_hex);
 	os_free(pmkid_hex);
 	os_free(cipher_suites_str);
@@ -1179,7 +1210,8 @@ err:
 					      res->peer_publish_id,
 					      res->peer_addr,
 					      res->fsd, res->fsd_gas,
-					      res->ssi, res->ssi_len);
+					      res->ssi, res->ssi_len,
+					      res->orig_addr);
 }
 
 
@@ -1279,12 +1311,23 @@ void wpas_notify_nan_transmit_req_status(struct wpa_supplicant *wpa_s,
 
 void wpas_notify_nan_bootstrap_request(struct wpa_supplicant *wpa_s,
 				       const u8 *peer_nmi, u16 pbm,
-				       int handle, u8 requestor_instance_id)
+				       int handle, u8 requestor_instance_id,
+				       const char *locale,
+				       const char *vendor_name,
+				       const char *model_name,
+				       const char *pairing_name)
 {
 	wpa_msg_global(wpa_s, MSG_INFO, NAN_BOOTSTRAP_REQUEST
 		       "peer_nmi=" MACSTR
-		       " pbm=0x%04x handle=%d requestor_instance_id=%u",
-		       MAC2STR(peer_nmi), pbm, handle, requestor_instance_id);
+		       " pbm=0x%04x handle=%d requestor_instance_id=%u%s%s%s%s%s%s%s%s",
+		       MAC2STR(peer_nmi), pbm, handle, requestor_instance_id,
+		       locale ? " locale=" : "", locale ? locale : "",
+		       vendor_name ? " vendorName=" : "",
+		       vendor_name ? vendor_name : "",
+		       model_name ? " modelName=" : "",
+		       model_name ? model_name : "",
+		       pairing_name ? " pairingName=" : "",
+		       pairing_name ? pairing_name : "");
 }
 
 
@@ -1358,6 +1401,19 @@ void wpas_notify_nan_pairing_request(struct wpa_supplicant *wpa_s,
 		       MAC2STR(peer_nmi), csid, instance_id,
 		       wpa_key_mgmt_txt(key_mgmt, WPA_PROTO_RSN),
 		       verify);
+}
+
+
+void wpas_notify_nan_pkr_update(struct wpa_supplicant *wpa_s,
+				const u8 *peer_nmi, const u8 *iik,
+				bool revoked)
+{
+	char iik_hex[2 * NAN_IIK_LEN + 1];
+
+	wpa_snprintf_hex(iik_hex, sizeof(iik_hex), iik, NAN_IIK_LEN);
+	wpa_msg_global(wpa_s, MSG_INFO, NAN_PKR_UPDATE "addr=" MACSTR
+		       " iik=%s revoked=%d",
+		       MAC2STR(peer_nmi), iik_hex, revoked);
 }
 
 #endif /* CONFIG_PASN */
@@ -1482,6 +1538,43 @@ void wpas_notify_nan_cluster_join(struct wpa_supplicant *wpa_s,
 }
 
 
+void wpas_notify_nan_cm_terminated(struct wpa_supplicant *wpa_s,
+				   const u8 *peer_nmi, enum nan_cm_sa type,
+				   const u8 *init_ndi, const u8 *resp_ndi,
+				   bool locally_generated)
+{
+	static const char * const sa_str[] = {
+		[NAN_CM_SA_NPKSA] = "npksa",
+		[NAN_CM_SA_NM_TKSA] = "nm_tksa",
+		[NAN_CM_SA_ND_TKSA] = "nd_tksa",
+	};
+
+	if (type == NAN_CM_SA_ND_TKSA)
+		wpa_msg_global(wpa_s, MSG_INFO, NAN_CM_TERMINATED
+			       "addr=" MACSTR " sa=%s init_ndi=" MACSTR
+			       " resp_ndi=" MACSTR " locally_generated=%d",
+			       MAC2STR(peer_nmi), sa_str[type],
+			       MAC2STR(init_ndi), MAC2STR(resp_ndi),
+			       locally_generated);
+	else
+		wpa_msg_global(wpa_s, MSG_INFO, NAN_CM_TERMINATED
+			       "addr=" MACSTR " sa=%s locally_generated=%d",
+			       MAC2STR(peer_nmi), sa_str[type],
+			       locally_generated);
+}
+
+
+void wpas_notify_nan_cm_nd_tk_rekeyed(struct wpa_supplicant *wpa_s,
+				      const u8 *peer_nmi, u8 ndp_id,
+				      const u8 *init_ndi, const u8 *resp_ndi)
+{
+	wpa_msg_global(wpa_s, MSG_INFO, NAN_CM_ND_TK_REKEYED
+		       "addr=" MACSTR " ndp_id=%u init_ndi=" MACSTR
+		       " resp_ndi=" MACSTR, MAC2STR(peer_nmi), ndp_id,
+		       MAC2STR(init_ndi), MAC2STR(resp_ndi));
+}
+
+
 void wpas_notify_nan_schedule_changed(struct wpa_supplicant *wpa_s,
 				      const u8 *peer_nmi)
 {
@@ -1502,7 +1595,11 @@ void wpas_notify_nan_sched_update_done(struct wpa_supplicant *wpa_s,
 void wpas_notify_nan_pairing_status(struct wpa_supplicant *wpa_s,
 				    const u8 *peer_addr, int akmp,
 				    int cipher, u16 status,
-				    const u8 *nd_pmk)
+				    const u8 *nd_pmk,
+				    const char *psi_locale,
+				    const char *psi_vendor_name,
+				    const char *psi_model_name,
+				    const char *psi_pairing_name)
 {
 	char nd_pmk_hex[2 * PMK_LEN + 1];
 
@@ -1513,13 +1610,21 @@ void wpas_notify_nan_pairing_status(struct wpa_supplicant *wpa_s,
 		nd_pmk_hex[0] = '\0';
 
 	wpa_msg_global(wpa_s, MSG_INFO, NAN_PAIRING_STATUS "addr=" MACSTR
-		       " akmp=%s cipher=%s status=%s%s%s",
+		       " akmp=%s cipher=%s status=%s%s%s%s%s%s%s%s%s%s%s",
 		       MAC2STR(peer_addr),
 		       wpa_key_mgmt_txt(akmp, WPA_PROTO_RSN),
 		       wpa_cipher_txt(cipher),
 		       status == WLAN_STATUS_SUCCESS ? "success" : "failure",
 		       nd_pmk ? " nd_pmk=" : "",
-		       nd_pmk ? nd_pmk_hex : "");
+		       nd_pmk ? nd_pmk_hex : "",
+		       psi_locale ? " locale=" : "",
+		       psi_locale ? psi_locale : "",
+		       psi_vendor_name ? " vendorName=" : "",
+		       psi_vendor_name ? psi_vendor_name : "",
+		       psi_model_name ? " modelName=" : "",
+		       psi_model_name ? psi_model_name : "",
+		       psi_pairing_name ? " pairingName=" : "",
+		       psi_pairing_name ? psi_pairing_name : "");
 	forced_memzero(nd_pmk_hex, sizeof(nd_pmk_hex));
 }
 

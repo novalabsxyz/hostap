@@ -292,6 +292,7 @@ struct wpa_driver_nl80211_data {
 
 #ifdef CONFIG_NAN
 	unsigned int nan_started:1;
+	unsigned int nan_beacons_registered:1;
 #endif /* CONFIG_NAN */
 #ifdef CONFIG_PR
 	struct i802_bss *pd_bss; /* PD wdev; not in the BSS list */
@@ -375,6 +376,7 @@ int nl80211_get_link_signal(struct i802_bss *bss, const u8 *bssid,
 int nl80211_get_link_noise(struct i802_bss *bss,
 			   struct wpa_signal_info *sig_change);
 int nl80211_get_wiphy_index(struct i802_bss *bss);
+int nl80211_get_macaddr(struct i802_bss *bss, u8 *addr);
 int wpa_driver_nl80211_set_mode(struct i802_bss *bss,
 				enum nl80211_iftype nlmode);
 int wpa_driver_nl80211_mlme(struct wpa_driver_nl80211_data *drv,
@@ -400,7 +402,8 @@ void nl80211_restore_ap_mode(struct i802_bss *bss);
 struct i802_link * nl80211_get_link(struct i802_bss *bss, s8 link_id);
 u8 nl80211_get_link_id_from_link(struct i802_bss *bss, struct i802_link *link);
 int nl80211_remove_link(struct i802_bss *bss, int link_id);
-void nl80211_update_active_links(struct i802_bss *bss, int link_id);
+void nl80211_update_active_links(struct i802_bss *bss, int link_id,
+				 bool set_active_links);
 int nl80211_has_ifidx(struct wpa_driver_nl80211_data *drv, int ifidx,
 		      int ifidx_reason);
 

@@ -17,6 +17,8 @@
 #include "common/dpp.h"
 #include "utils/list.h"
 #include "ap_config.h"
+#include "comeback_token.h"
+#include "mld.h"
 #include "drivers/driver.h"
 
 #define OCE_STA_CFON_ENABLED(hapd) \
@@ -174,21 +176,6 @@ struct hostapd_sae_commit_queue {
 	u8 msg[];
 };
 
-struct mld_link_info {
-	u8 valid:1;
-	u8 nstr_bitmap_len:2;
-	u8 local_addr[ETH_ALEN];
-	u8 peer_addr[ETH_ALEN];
-
-	u8 nstr_bitmap[2];
-
-	u16 capability;
-
-	u16 status;
-	u16 resp_sta_profile_len;
-	u8 *resp_sta_profile;
-};
-
 /**
  * struct hostapd_data - hostapd per-BSS data structure
  */
@@ -256,6 +243,9 @@ struct hostapd_data {
 	struct dl_list erp_keys; /* struct eap_server_erp_key */
 
 	int parameter_set_count;
+
+	/* Previous WMM element information */
+	struct hostapd_wmm_ac_params prev_wmm[WMM_AC_NUM];
 
 	/* Time Advertisement */
 	u8 time_update_counter;
@@ -394,7 +384,6 @@ struct hostapd_data {
 #ifdef CONFIG_SAE
 
 #define COMEBACK_KEY_SIZE 8
-#define COMEBACK_PENDING_IDX_SIZE 256
 
 	/** Key used for generating SAE anti-clogging tokens */
 	u8 comeback_key[COMEBACK_KEY_SIZE];
@@ -530,6 +519,11 @@ struct hostapd_data {
 
 	u64 scan_cookie; /* Scan instance identifier for the ongoing HT40 scan
 			  */
+
+#if defined(CONFIG_INTERWORKING) || defined(CONFIG_DPP)
+	bool gas_serv_initialized;
+	struct dl_list gas_peers; /* dl_list of struct gas_peer */
+#endif /* CONFIG_INTERWORKING || CONFIG_DPP */
 };
 
 
@@ -561,6 +555,11 @@ struct hostapd_mld {
 
 	struct hostapd_data *fbss;
 	struct dl_list links; /* List head of all affiliated links */
+
+	/* Bitmap for WDS interface name identifiers (1..2007) used to generate
+	 * unique interface names for WDS stations at the MLD level
+	 */
+	u32 wds_ifname_id[AID_WORDS];
 
 	int ctrl_sock;
 	struct dl_list ctrl_dst;
@@ -738,9 +737,6 @@ struct hostapd_iface {
 	unsigned int airtime_quantum;
 #endif /* CONFIG_AIRTIME_POLICY */
 
-	/* Previous WMM element information */
-	struct hostapd_wmm_ac_params prev_wmm[WMM_AC_NUM];
-
 	/* Maximum number of interfaces supported for MBSSID advertisement */
 	unsigned int mbssid_max_interfaces;
 	/* Maximum profile periodicity for enhanced MBSSID advertisement */
@@ -761,6 +757,39 @@ struct hostapd_iface {
 	/* Use assisted DFS functionality from the driver. This is used only
 	 * in wpa_supplicant builds for P2P GO functionality. */
 	bool assisted_dfs;
+
+#ifdef CONFIG_AFC
+	struct wpabuf *afc_request;
+	char *afc_response;
+	struct {
+		unsigned int request_id;
+		int timeout;
+		unsigned int num_freq_range;
+		struct afc_freq_range_elem {
+			int low_freq;
+			int high_freq;
+			/**
+			 * Maximum EIRP power spectral density received from
+			 * the AFC coordinator for this band
+			 */
+			double max_psd;
+		} *freq_range;
+		unsigned int num_chan_info;
+		struct afc_chan_info_elem {
+			int chan;
+			/**
+			 * Maximum EIRP power received from the AFC coordinator
+			 * for this channel for each op_class
+			 */
+			double power[5];
+		} *chan_info_list;
+		bool data_valid;
+	} afc;
+#endif /* CONFIG_AFC */
+
+#ifdef CONFIG_WIFI_STATS
+	struct wifi_stats_ctx *wifi_stats;
+#endif /* CONFIG_WIFI_STATS */
 };
 
 /* hostapd.c */
@@ -817,6 +846,38 @@ void hostapd_ocv_check_csa_sa_query(void *eloop_ctx, void *timeout_ctx);
 
 void hostapd_switch_color(struct hostapd_data *hapd, u64 bitmap);
 void hostapd_cleanup_cca_params(struct hostapd_data *hapd);
+#ifdef CONFIG_AFC
+int hostap_afc_get_chan_max_eirp_power(struct hostapd_iface *iface, bool psd,
+				       int *power);
+int hostapd_afc_handle_request(struct hostapd_iface *iface);
+void hostapd_afc_send_request(struct hostapd_iface *iface);
+void hostapd_afc_stop(struct hostapd_iface *iface);
+void hostap_afc_disable_channels(struct hostapd_iface *iface);
+#else /* CONFIG_AFC */
+static inline int
+hostap_afc_get_chan_max_eirp_power(struct hostapd_iface *iface, bool psd,
+				   int *power)
+{
+	return -EINVAL;
+}
+
+static inline int hostapd_afc_handle_request(struct hostapd_iface *iface)
+{
+	return 1;
+}
+
+static inline void hostapd_afc_send_request(struct hostapd_iface *iface)
+{
+}
+
+static inline void hostapd_afc_stop(struct hostapd_iface *iface)
+{
+}
+
+static inline void hostap_afc_disable_channels(struct hostapd_iface *iface)
+{
+}
+#endif /* CONFIG_AFC */
 
 /* utils.c */
 int hostapd_register_probereq_cb(struct hostapd_data *hapd,

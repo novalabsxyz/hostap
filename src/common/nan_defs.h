@@ -10,6 +10,8 @@
 #ifndef NAN_DEFS_H
 #define NAN_DEFS_H
 
+#include "utils/list.h"
+
 /* Wi-Fi Aware spec v4.0, Table 35 (NAI Action frame subtypes) */
 enum nan_subtype {
 	NAN_SUBTYPE_INVALID			= 0,
@@ -26,6 +28,9 @@ enum nan_subtype {
 	NAN_SUBTYPE_SCHEDULE_RESPONSE		= 11,
 	NAN_SUBTYPE_SCHEDULE_CONFIRM		= 12,
 	NAN_SUBTYPE_SCHEDULE_UPDATE_NOTIF	= 13,
+	NAN_SUBTYPE_PROTECTED_TRANSPORT		= 14,
+	NAN_SUBTYPE_CONNECTION_MGMT		= 15,
+	NAN_SUBTYPE_DEAUTH			= 16,
 };
 
 enum nan_attr_id {
@@ -70,8 +75,28 @@ enum nan_attr_id {
 	NAN_ATTR_NPBA = 0x2C, /* NAN Pairing Bootstrapping attribute */
 	NAN_ATTR_S3 = 0x2D,
 	NAN_ATTR_TPEA = 0x2E, /* Transmit Power Envelope attribute */
+	NAN_ATTR_PBEA = 0x2F, /* Pairing Bootstrapping Extension attribute */
+	NAN_ATTR_IRSA = 0x30, /* Identity Resolution Set attribute */
+	NAN_ATTR_RSIA = 0x31, /* Randomize Service ID attribute */
+	NAN_ATTR_PROXY_META = 0x33,
+	NAN_ATTR_PKRA = 0x34, /* Public Key Record attribute */
+	NAN_ATTR_PTA = 0x35, /* Protected Transport attribute */
+	NAN_ATTR_KAA = 0x36, /* Keep Alive attribute */
+	NAN_ATTR_TNA = 0x37, /* Termination Notification attribute */
+	NAN_ATTR_SAQA = 0x38, /* SA Query attribute */
+	NAN_ATTR_RKA = 0x39, /* Rekey attribute */
+	NAN_ATTR_NIKA = 0x3A, /* NAN Identity Key attribute */
 	NAN_ATTR_VENDOR_SPECIFIC = 0xDD,
 };
+
+/* Wi-Fi Aware R5 spec, Table 79 (NAN Connection Capability Bitmap format) */
+#define NAN_CONN_CAPA_WIFI_DIRECT  BIT(0)
+#define NAN_CONN_CAPA_P2PS         BIT(1)
+#define NAN_CONN_CAPA_TDLS         BIT(2)
+#define NAN_CONN_CAPA_WLAN_INFRA   BIT(3)
+#define NAN_CONN_CAPA_IBSS         BIT(4)
+#define NAN_CONN_CAPA_MESH         BIT(5)
+#define NAN_CONN_CAPA_IDP          BIT(6)
 
 /* Wi-Fi Aware spec v4.0, Table 43 (Reason Code field) */
 enum nan_reason {
@@ -100,6 +125,7 @@ enum nan_reason {
 #define NAN_SRV_CTRL_SRV_INFO                 BIT(4)
 #define NAN_SRV_CTRL_DISCOVERY_RANGE_LIMITED  BIT(5)
 #define NAN_SRV_CTRL_BINDING_BITMAP           BIT(6)
+#define NAN_SRV_CTRL_SERVICE_ID_RANDOMIZATION BIT(7)
 
 enum nan_service_control_type {
 	NAN_SRV_CTRL_PUBLISH = 0,
@@ -170,6 +196,7 @@ enum nan_pairing_bootstrapping_method {
 
 #define NAN_ATTR_HDR_LEN 3
 #define NAN_SERVICE_ID_LEN 6
+#define NAN_RSID_LEN 6 /* Randomized Service ID length (truncated SipHash) */
 
 #define NAN_USD_DEFAULT_FREQ 2437
 
@@ -608,7 +635,7 @@ struct nan_shared_key {
 	u8 key[0]; /* IEEE 802.11 RSNA Key Descriptor */
 } STRUCT_PACKED;
 
-/* Wi-Fi Aware spec v4.0, Table 141 (Capability Info field) */
+/* Wi-Fi Aware R5 draft v0.0.16, Table 173 (Capability Info field) */
 #define NAN_DEV_CAPA_EXT_INFO_0_REG_VALID         BIT(0)
 #define NAN_DEV_CAPA_EXT_INFO_0_AP_TYPE_POS       1
 #define NAN_DEV_CAPA_EXT_INFO_0_AP_TYPE_MASK      (BIT(1) | BIT(2) | BIT(3))
@@ -620,6 +647,36 @@ struct nan_shared_key {
 
 #define NAN_DEV_CAPA_EXT_INFO_1_PAIRING_SETUP     BIT(0)
 #define NAN_DEV_CAPA_EXT_INFO_1_NPK_NIK_CACHING   BIT(1)
+#define NAN_DEV_CAPA_EXT_INFO_1_PIK_CACHING       BIT(2)
+#define NAN_DEV_CAPA_EXT_INFO_1_CROSS_LAYER_PAIR  BIT(3)
+/* b12-b15: Wi-Fi Generational Info */
+#define NAN_DEV_CAPA_EXT_INFO_1_WIFI_GEN_POS      4
+#define NAN_DEV_CAPA_EXT_INFO_1_WIFI_GEN_MASK     (BIT(4) | BIT(5) | \
+						   BIT(6) | BIT(7))
+
+#define NAN_DEV_CAPA_EXT_INFO_2_IDP_TWT_SUPPORT   BIT(0)
+#define NAN_DEV_CAPA_EXT_INFO_2_CM_DEFAULT_KA     BIT(1)
+#define NAN_DEV_CAPA_EXT_INFO_2_CM_DEAUTH_SA_QUERY BIT(2)
+#define NAN_DEV_CAPA_EXT_INFO_2_PIK_SUPPORT       BIT(3)
+#define NAN_DEV_CAPA_EXT_INFO_2_CM_NDTK_REKEY     BIT(4)
+#define NAN_DEV_CAPA_EXT_INFO_2_CM_TERM_NOTIF     BIT(5)
+/* Connection Management capabilities (b17, b18, b20, and b21) */
+#define NAN_DEV_CAPA_EXT_INFO_2_CM_MASK \
+	(NAN_DEV_CAPA_EXT_INFO_2_CM_DEFAULT_KA | \
+	 NAN_DEV_CAPA_EXT_INFO_2_CM_DEAUTH_SA_QUERY | \
+	 NAN_DEV_CAPA_EXT_INFO_2_CM_NDTK_REKEY | \
+	 NAN_DEV_CAPA_EXT_INFO_2_CM_TERM_NOTIF)
+
+/* b22-b37: Maximum Service Specific Info length for SDEA in follow up unicast
+ * frame the device can receive */
+#define NAN_DEV_CAPA_EXT_GET_MAX_SSI_LEN(info) \
+	((((info)[2] >> 6) & 0x03) | \
+	 (((u16) (info)[3]) << 2) | \
+	 (((u16) ((info)[4] & 0x3F)) << 10))
+
+/* Capability Info field length with b0-b15 and with b0-b39 */
+#define NAN_DEV_CAPA_EXT_MIN_LEN                  2
+#define NAN_DEV_CAPA_EXT_R5_LEN                   5
 
 /* Wi-Fi Aware spec v4.0, Table 22 (NIRA Cryptographic Parameters and Methods)
  */
@@ -628,7 +685,10 @@ struct nan_shared_key {
 #define NAN_NIRA_STR		"NIR"
 #define NAN_NIRA_STR_LEN	3
 #define NAN_NIRA_CIPHER_VER_128	0
+#define NAN_IRSA_CIPHER_VER_SIPHASH_2_4	1
 #define NAN_NIK_LEN		16
+#define NAN_IIK_LEN		16
+#define NAN_PIK_LEN		16
 
 #define NAN_PASN_SSID "516F9A010000"
 
@@ -659,5 +719,99 @@ struct nan_key_lifetime_kde {
 	le16 key_bitmap;
 	be32 lifetime_sec;
 } STRUCT_PACKED;
+
+/* NAN Identity Key (NIK) entry */
+struct nan_nik_entry {
+	struct dl_list list;
+	u8 nik[NAN_NIK_LEN];
+	bool possessed_nik;
+	struct dl_list associated_nik;
+};
+
+/* Associated self NIK entry for nan_nik_entry.associated_nik list */
+struct nan_assoc_nik_entry {
+	struct dl_list list;
+	u8 nik[NAN_NIK_LEN];
+};
+
+/* Wi-Fi Aware spec R5, Table 151 (PBEA format), Extended Pairing Bootstrapping
+ * Method field
+ */
+#define NAN_PBEA_PKBST_ONE_WAY		BIT(0)
+#define NAN_PBEA_PKBST_MUTUAL		BIT(1)
+
+/* Wi-Fi Aware R5 spec, Table 35 (Record Control format) */
+#define NAN_PKR_CONF_VALID_AFTER	BIT(0)
+#define NAN_PKR_CONF_VALID_BEFORE	BIT(1)
+#define NAN_PKR_CONF_GIKS		BIT(2)
+#define NAN_PKR_CONF_DS_INFO		BIT(3)
+
+#define NAN_PKR_OP_CTRL_MUTUAL_REQUIRED	BIT(0)
+#define NAN_PKR_OP_CTRL_ONE_TIME_USE	BIT(1)
+#define NAN_PKR_OP_CTRL_REVOKED		BIT(2)
+
+/* Wi-Fi Aware spec R5, Table 34 (PKR format) and Table 36 */
+#define NAN_PKR_VERSION			0
+#define NAN_PKR_CIPHER_VERSION_0	0
+
+/* Wi-Fi Aware R5 spec, Table 156 (PTA format) */
+#define NAN_PTA_CTRL_TLV_PRESENT	BIT(0)
+#define NAN_PTA_TYPE_MASK		0x0f
+#define NAN_PTA_TYPE_REQUEST		0
+#define NAN_PTA_TYPE_RESPONSE		1
+#define NAN_PTA_TYPE_CONFIRM		2
+#define NAN_PTA_STATUS_SHIFT		4
+#define NAN_PTA_STATUS_ACCEPTED		0
+#define NAN_PTA_STATUS_REJECTED		1
+
+/* Wi-Fi Aware spec R5, 7.6.10.1 (Keep alive)
+ * Connection Management keep alive timing (seconds) */
+#define NAN_CM_KA_INTERVAL_DEFAULT	5
+#define NAN_CM_KA_RX_TIMEOUT_DEFAULT	15
+
+/* Wi-Fi Aware spec R5, Table 186 (KAA format)
+ * Keep Alive attribute Control field */
+#define NAN_KAA_CTRL_NDPS_PRESENT	BIT(0)
+
+/* Wi-Fi Aware spec R5, Table 188 (TNA format)
+ * Termination Notification attribute Control field */
+#define NAN_TNA_CTRL_NPKSA_TERM		BIT(0)
+#define NAN_TNA_CTRL_NM_TKSA_TERM	BIT(1)
+#define NAN_TNA_CTRL_ND_TKSA_TERM	BIT(2)
+
+/* Wi-Fi Aware spec R5, Table 189 (SAQA format)
+ * SA Query attribute Control field */
+#define NAN_SAQA_CTRL_TYPE_MASK		(BIT(0) | BIT(1))
+#define NAN_SAQA_CTRL_TYPE_REQUEST	0
+#define NAN_SAQA_CTRL_TYPE_RESPONSE	1
+#define NAN_SAQA_CTRL_NM_TKSA_QUERY	BIT(2)
+#define NAN_SAQA_CTRL_NPKSA_QUERY	BIT(3)
+
+/* Wi-Fi Aware spec R5, Table 190 (RKA format)
+ * Rekey attribute Control field */
+#define NAN_RKA_CTRL_MSG_TYPE_MASK		0x03
+#define NAN_RKA_CTRL_MSG_TYPE_INDICATION	0x00
+#define NAN_RKA_CTRL_MSG_TYPE_REQUEST		0x01
+#define NAN_RKA_CTRL_MSG_TYPE_RESPONSE		0x02
+#define NAN_RKA_CTRL_REKEY_TYPE_MASK		0x0c
+#define NAN_RKA_CTRL_REKEY_TYPE_ND_TK		0x00
+#define NAN_RKA_CTRL_REKEY_TYPE_NM_TK		0x04
+#define NAN_RKA_CTRL_REKEY_TYPE_NPK_PIK	0x08
+
+#define NAN_RKA_CTRL_ND_TK_IND \
+	(NAN_RKA_CTRL_MSG_TYPE_INDICATION | NAN_RKA_CTRL_REKEY_TYPE_ND_TK)
+#define NAN_RKA_CTRL_NM_TK_IND \
+	(NAN_RKA_CTRL_MSG_TYPE_INDICATION | NAN_RKA_CTRL_REKEY_TYPE_NM_TK)
+#define NAN_RKA_CTRL_ND_TK_REKEY \
+	(NAN_RKA_CTRL_MSG_TYPE_REQUEST | NAN_RKA_CTRL_REKEY_TYPE_ND_TK)
+#define NAN_RKA_CTRL_ND_TK_REKEY_RESP \
+	(NAN_RKA_CTRL_MSG_TYPE_RESPONSE | NAN_RKA_CTRL_REKEY_TYPE_ND_TK)
+#define NAN_RKA_CTRL_NM_TK_REKEY \
+	(NAN_RKA_CTRL_MSG_TYPE_REQUEST | NAN_RKA_CTRL_REKEY_TYPE_NM_TK)
+#define NAN_RKA_CTRL_NM_TK_REKEY_RESP \
+	(NAN_RKA_CTRL_MSG_TYPE_RESPONSE | NAN_RKA_CTRL_REKEY_TYPE_NM_TK)
+
+/* ND-TKSA identity: Initiator NDI followed by Responder NDI */
+#define NAN_ND_TKSA_IDENTITY_LEN	(2 * ETH_ALEN)
 
 #endif /* NAN_DEFS_H */

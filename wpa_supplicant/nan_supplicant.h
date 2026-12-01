@@ -17,6 +17,7 @@ int wpas_nan_init(struct wpa_supplicant *wpa_s);
 void wpas_nan_deinit(struct wpa_supplicant *wpa_s);
 int wpas_nan_start(struct wpa_supplicant *wpa_s);
 int wpas_nan_set(struct wpa_supplicant *wpa_s, char *cmd);
+void wpas_nan_deinit_pik_cache(struct wpa_supplicant *wpa_s);
 int wpas_nan_update_conf(struct wpa_supplicant *wpa_s);
 int wpas_nan_stop(struct wpa_supplicant *wpa_s);
 void wpas_nan_flush(struct wpa_supplicant *wpa_s);
@@ -30,10 +31,13 @@ void wpas_nan_ulw_update(struct wpa_supplicant *wpa_s,
 			 const u8 *ulw, size_t ulw_len);
 void wpas_nan_chan_evacuation(struct wpa_supplicant *wpa_s,
 			      const struct nan_chan_evacuation_info *info);
-int wpas_nan_sched_config_map(struct wpa_supplicant *wpa_s, const char *cmd);
+int wpas_nan_sched_config_map(struct wpa_supplicant *wpa_s, char *cmd);
 int wpas_nan_ndp_request(struct wpa_supplicant *wpa_s, char *cmd);
+void wpas_nan_rx_beacon(struct wpa_supplicant *wpa_s,
+			const struct ieee80211_mgmt *mgmt, size_t len);
 void wpas_nan_rx_naf(struct wpa_supplicant *wpa_s,
 		     const struct ieee80211_mgmt *mgmt, size_t len);
+void wpas_nan_flush_niks(struct wpa_supplicant *wpa_s);
 int wpas_nan_ndp_response(struct wpa_supplicant *wpa_s, char *cmd);
 int wpas_nan_ndp_terminate(struct wpa_supplicant *wpa_s, char *cmd);
 int wpas_nan_peer_info(struct wpa_supplicant *wpa_s, const char *cmd,
@@ -47,13 +51,25 @@ void wpas_nan_data_interface_removed(struct wpa_supplicant *wpa_s);
 
 int wpas_nan_pair(struct wpa_supplicant *wpa_s, const u8 *peer_addr,
 		  u8 auth_mode, int cipher, int handle, u8 peer_instance_id,
-		  bool responder, const char *password);
+		  bool responder, const char *password, bool auto_nik_exchange);
 int wpas_nan_pairing_start(struct wpa_supplicant *wpa_s, char *cmd);
 int wpas_nan_pairing_abort(struct wpa_supplicant *wpa_s, const char *cmd);
+int wpas_nan_send_nik(struct wpa_supplicant *wpa_s, const char *cmd);
+int wpas_nan_cm_terminate(struct wpa_supplicant *wpa_s, char *cmd);
+int wpas_nan_cm_deauth(struct wpa_supplicant *wpa_s, const char *cmd);
+int wpas_nan_cm_rekey(struct wpa_supplicant *wpa_s, char *cmd);
+int wpas_nan_get_sae_pairing_tk(struct wpa_supplicant *wpa_s, const char *cmd,
+				char *buf, size_t buflen);
+int wpas_nan_get_sae_pairing_pmkid(struct wpa_supplicant *wpa_s,
+				   const char *cmd, char *buf, size_t buflen);
+int wpas_nan_get_self_pkr(struct wpa_supplicant *wpa_s, char *buf,
+			  size_t buflen);
+int wpas_nan_update_pkr(struct wpa_supplicant *wpa_s, char *cmd);
 int wpas_nan_pasn_auth_tx_status(struct wpa_supplicant *wpa_s, const u8 *data,
 				 size_t data_len, bool acked);
 int wpas_nan_pasn_auth_rx(struct wpa_supplicant *wpa_s,
-			  const struct ieee80211_mgmt *mgmt, size_t len);
+			  const struct ieee80211_mgmt *mgmt, size_t len,
+			  int freq);
 
 #else /* CONFIG_NAN */
 
@@ -63,6 +79,9 @@ static inline int wpas_nan_init(struct wpa_supplicant *wpa_s)
 }
 
 static inline void wpas_nan_deinit(struct wpa_supplicant *wpa_s)
+{}
+
+static inline void wpas_nan_deinit_pik_cache(struct wpa_supplicant *wpa_s)
 {}
 
 static inline int wpas_nan_start(struct wpa_supplicant *wpa_s)
@@ -104,9 +123,17 @@ static inline void wpas_nan_ulw_update(struct wpa_supplicant *wpa_s,
 				       const u8 *ulw, size_t ulw_len)
 {}
 
+static inline void wpas_nan_rx_beacon(struct wpa_supplicant *wpa_s,
+				      const struct ieee80211_mgmt *mgmt,
+				      size_t len)
+{}
+
 static inline void wpas_nan_rx_naf(struct wpa_supplicant *wpa_s,
 				   const struct ieee80211_mgmt *mgmt,
 				   size_t len)
+{}
+
+static inline void wpas_nan_flush_niks(struct wpa_supplicant *wpa_s)
 {}
 
 static inline bool wpas_nan_is_peer_paired(struct wpa_supplicant *wpa_s,

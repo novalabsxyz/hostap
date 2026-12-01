@@ -35,7 +35,6 @@
 #define WLAN_STA_WDS BIT_ULL(14)
 #define WLAN_STA_ASSOC_REQ_OK BIT_ULL(15)
 #define WLAN_STA_WPS2 BIT_ULL(16)
-#define WLAN_STA_GAS BIT_ULL(17)
 #define WLAN_STA_VHT BIT_ULL(18)
 #define WLAN_STA_WNM_SLEEP_MODE BIT_ULL(19)
 #define WLAN_STA_VHT_OPMODE_ENABLED BIT_ULL(20)
@@ -90,21 +89,18 @@ struct eap_over_auth_data {
 	bool add_mic;
 	u8 epp_pmkid_cur[PMKID_LEN];
 	u8 epp_pmkid_next[PMKID_LEN];
+#ifdef CONFIG_PQC
+	const struct ieee80211_pqc_profile *pqc_profile;
+	struct wpabuf *ml_kem_ss;
+	struct wpabuf *ml_kem_ciphertext;
+	struct crypto_hash *transcript;
+	u16 last_stored_auth_transaction;
+	u8 security_profile;
+	bool auth_success;
+#endif /* CONFIG_PQC */
 };
 
 #define EHT_ML_MAX_STA_PROF_LEN 1024
-struct mld_info {
-	bool mld_sta;
-
-	struct ml_common_info {
-		u8 mld_addr[ETH_ALEN];
-		u16 medium_sync_delay;
-		u16 eml_capa;
-		u16 mld_capa;
-	} common_info;
-
-	struct mld_link_info links[MAX_NUM_MLD_LINKS];
-};
 
 struct dscp_policy_state {
 	size_t offset;
@@ -119,6 +115,11 @@ struct sta_info {
 	be32 ipaddr;
 	struct dl_list ip6addr; /* list head for struct ip6addr */
 	u16 aid; /* STA's unique AID (1 .. 2007) or 0 if not yet assigned */
+#ifdef CONFIG_IEEE80211BE
+	u16 wds_ifname_id; /* WDS interface name identifier (1 .. 2007) for MLO
+			    * WDS stations, used to generate unique interface
+			    * names. 0 if not yet assigned. */
+#endif /* CONFIG_IEEE80211BE */
 	u16 disconnect_reason_code; /* RADIUS server override */
 	unsigned long long flags; /* Bitfield of WLAN_STA_* */
 	u16 capability;
@@ -128,6 +129,8 @@ struct sta_info {
 	u8 qosinfo; /* Valid when WLAN_STA_WMM is set */
 #ifdef CONFIG_ENC_ASSOC
 	bool epp_sta; /* Indicates if the station is an EPP peer */
+	bool epp_eap_done; /* Indicates if an EPP STA has completed EAP
+			    * authentication using Authentication frames */
 #endif /* CONFIG_ENC_ASSOC */
 #ifdef CONFIG_PMKSA_PRIVACY
 	u8 snonce[NONCE_LEN]; /* SNonce to compute next PMKID if
@@ -245,12 +248,6 @@ struct sta_info {
 				* transaction identifiers */
 	struct os_reltime sa_query_start;
 
-#if defined(CONFIG_INTERWORKING) || defined(CONFIG_DPP)
-#define GAS_DIALOG_MAX 8 /* Max concurrent dialog number */
-	struct gas_dialog_info *gas_dialog;
-	u8 gas_dialog_next;
-#endif /* CONFIG_INTERWORKING || CONFIG_DPP */
-
 	struct wpabuf *wps_ie; /* WPS IE from (Re)Association Request */
 	struct wpabuf *p2p_ie; /* P2P IE from (Re)Association Request */
 	struct wpabuf *hs20_ie; /* HS 2.0 IE from (Re)Association Request */
@@ -273,6 +270,9 @@ struct sta_info {
 
 	/* valid only if session_timeout_set == 1 */
 	struct os_reltime session_timeout;
+
+	/* Status code in the last transmitted Authentication frame */
+	u16 last_tx_auth_status;
 
 	/* Last Authentication/(Re)Association Request/Action frame sequence
 	 * control */
@@ -342,6 +342,7 @@ struct sta_info {
 	size_t last_tk_len;
 	u8 *sae_postponed_commit;
 	size_t sae_postponed_commit_len;
+	u16 sae_postponed_commit_status;
 #endif /* CONFIG_TESTING_OPTIONS */
 #ifdef CONFIG_AIRTIME_POLICY
 	unsigned int airtime_weight;
@@ -350,6 +351,7 @@ struct sta_info {
 
 #ifdef CONFIG_PASN
 	struct pasn_data *pasn;
+	bool sec_prof_used;
 #endif /* CONFIG_PASN */
 
 #ifdef CONFIG_IEEE80211BE
@@ -377,6 +379,14 @@ struct sta_info {
 	u8 unsolicited_dialog_token;
 	struct dscp_policy_state dscp_state;
 #endif /* CONFIG_ROBUST_AV */
+
+	/* (Re)Association Response frame with status success whose TX status
+	 * reported no ACK; see ieee802_11_rx_from_unknown() */
+	struct wpabuf *unacked_assoc_resp;
+
+#ifdef CONFIG_WIFI_STATS
+	struct wifi_stats_sta_buf *wifi_stats;
+#endif /* CONFIG_WIFI_STATS */
 };
 
 
@@ -488,6 +498,7 @@ static inline void ap_sta_set_mld(struct sta_info *sta, bool mld)
 }
 
 void ap_sta_free_sta_profile(struct mld_info *info);
+void ap_sta_free_ml_kem_data(struct eap_over_auth_data *auth_data);
 
 void hostapd_free_link_stas(struct hostapd_data *hapd);
 void set_wpa_sm_for_each_partner_link(struct hostapd_data *hapd,

@@ -2415,8 +2415,14 @@ static u8 * wpa_ft_process_rdie(struct wpa_state_machine *sm,
 		   id, descr_count);
 	wpa_hexdump(MSG_MSGDUMP, "FT: Resource descriptor IE(s)",
 		    ies, ies_len);
+	if (descr_count == 0 ||
+	    ieee802_11_ie_count(ies, ies_len) < descr_count) {
+		wpa_printf(MSG_DEBUG,
+			   "FT: Ignore invalid resource request with no (or incomplete) Resource Descriptors");
+		return pos;
+	}
 
-	if (end - pos < (int) sizeof(*rdie)) {
+	if (end - pos < 2 + (int) sizeof(*rdie)) {
 		wpa_printf(MSG_ERROR, "FT: Not enough room for response RDIE");
 		return pos;
 	}
@@ -2431,9 +2437,7 @@ static u8 * wpa_ft_process_rdie(struct wpa_state_machine *sm,
 
 	if (ieee802_11_parse_elems((u8 *) ies, ies_len, &parse, 1) ==
 	    ParseFailed) {
-		wpa_printf(MSG_DEBUG, "FT: Failed to parse request IEs");
-		rdie->status_code =
-			host_to_le16(WLAN_STATUS_UNSPECIFIED_FAILURE);
+		wpa_printf(MSG_DEBUG, "FT: Failed to parse request elements - ignore Resource Request");
 		return pos;
 	}
 
@@ -2769,13 +2773,11 @@ u8 * wpa_sm_write_assoc_resp_ies(struct wpa_state_machine *sm, u8 *pos,
 
 	ric_start = pos;
 	if (wpa_ft_parse_ies(req_ies, req_ies_len, &parse,
-			     sm->wpa_key_mgmt, false) == 0 && parse.ric) {
+			     sm->wpa_key_mgmt, false) == 0 && parse.ric &&
+	    auth_alg == WLAN_AUTH_FT) {
 		pos = wpa_ft_process_ric(sm, pos, end, parse.ric,
 					 parse.ric_len);
-		if (auth_alg == WLAN_AUTH_FT)
-			*elem_count +=
-				ieee802_11_ie_count(ric_start,
-						    pos - ric_start);
+		*elem_count += ieee802_11_ie_count(ric_start, pos - ric_start);
 	}
 	if (ric_start == pos)
 		ric_start = NULL;

@@ -16,6 +16,7 @@
 #include "crypto/sha512.h"
 #include "crypto/aes_wrap.h"
 #include "crypto/crypto.h"
+#include "crypto/random.h"
 #include "ieee802_11_defs.h"
 #include "ieee802_11_common.h"
 #include "defs.h"
@@ -42,6 +43,10 @@ static unsigned int wpa_kck_len(int akmp, size_t pmk_len)
 	case WPA_KEY_MGMT_SAE_EXT_KEY:
 	case WPA_KEY_MGMT_FT_SAE_EXT_KEY:
 		return pmk_len / 2;
+#ifdef CONFIG_ENC_ASSOC
+	case WPA_KEY_MGMT_EPPKE:
+		return 32;
+#endif /* CONFIG_ENC_ASSOC */
 	default:
 		return 16;
 	}
@@ -63,7 +68,7 @@ static unsigned int wpa_kck2_len(int akmp)
 #endif /* CONFIG_IEEE80211R */
 
 
-unsigned int wpa_kek_len(int akmp, size_t pmk_len)
+unsigned int wpa_kek_len(int akmp, size_t pmk_len, u16 pasn_group)
 {
 	switch (akmp) {
 	case WPA_KEY_MGMT_FILS_SHA384:
@@ -82,6 +87,12 @@ unsigned int wpa_kek_len(int akmp, size_t pmk_len)
 	case WPA_KEY_MGMT_SAE_EXT_KEY:
 	case WPA_KEY_MGMT_FT_SAE_EXT_KEY:
 		return pmk_len <= 32 ? 16 : 32;
+#ifdef CONFIG_ENC_ASSOC
+	case WPA_KEY_MGMT_EPPKE:
+		if (pasn_group == 21 || pasn_group == 20)
+			return 32;
+		return 16;
+#endif /* CONFIG_ENC_ASSOC */
 	default:
 		return 16;
 	}
@@ -103,6 +114,22 @@ static unsigned int wpa_kek2_len(int akmp)
 #endif /* CONFIG_IEEE80211R */
 
 
+#ifdef CONFIG_ENC_ASSOC
+static int rsn_eppke_mic_len(u16 pasn_group)
+{
+	/* MIC length is half of the output length of the hash algorithm */
+	switch (pasn_group) {
+	case 21:
+		return 32;
+	case 20:
+		return 24;
+	default:
+		return 16;
+	}
+}
+#endif /* CONFIG_ENC_ASSOC */
+
+
 static int rsn_mic_len_hash(size_t pmk_len, enum rsn_hash_alg hash)
 {
 	switch (hash) {
@@ -117,9 +144,13 @@ static int rsn_mic_len_hash(size_t pmk_len, enum rsn_hash_alg hash)
 	}
 }
 
-unsigned int wpa_mic_len(int akmp, size_t pmk_len, enum rsn_hash_alg hash)
+unsigned int wpa_mic_len(int akmp, size_t pmk_len, enum rsn_hash_alg hash,
+			 u16 pasn_group)
 {
 	switch (akmp) {
+	case WPA_KEY_MGMT_PQC_8021X:
+	case WPA_KEY_MGMT_FT_PQC_8021X:
+		return rsn_mic_len_hash(pmk_len, hash);
 	case WPA_KEY_MGMT_IEEE8021X_SUITE_B_192:
 	case WPA_KEY_MGMT_FT_IEEE8021X_SHA384:
 	case WPA_KEY_MGMT_IEEE8021X_SHA384:
@@ -136,6 +167,10 @@ unsigned int wpa_mic_len(int akmp, size_t pmk_len, enum rsn_hash_alg hash)
 	case WPA_KEY_MGMT_SAE_EXT_KEY:
 	case WPA_KEY_MGMT_FT_SAE_EXT_KEY:
 		return rsn_mic_len_hash(pmk_len, hash);
+#ifdef CONFIG_ENC_ASSOC
+	case WPA_KEY_MGMT_EPPKE:
+		return rsn_eppke_mic_len(pasn_group);
+#endif /* CONFIG_ENC_ASSOC */
 	default:
 		return 16;
 	}
@@ -234,6 +269,12 @@ int rsn_key_mgmt_to_wpa_akm(u32 akm_suite)
 #endif /* CONFIG_PASN */
 	case RSN_AUTH_KEY_MGMT_EPPKE:
 		return WPA_KEY_MGMT_EPPKE;
+#ifdef CONFIG_PQC
+	case RSN_AUTH_KEY_MGMT_802_1X_PQC:
+		return WPA_KEY_MGMT_PQC_8021X;
+	case RSN_AUTH_KEY_MGMT_FT_802_1X_PQC:
+		return WPA_KEY_MGMT_FT_PQC_8021X;
+#endif /* CONFIG_PQC */
 	default:
 		return 0;
 	}
@@ -251,7 +292,9 @@ int wpa_use_akm_defined(int akmp)
 		akmp == WPA_KEY_MGMT_DPP ||
 		akmp == WPA_KEY_MGMT_FT_IEEE8021X_SHA384 ||
 		akmp == WPA_KEY_MGMT_IEEE8021X_SHA384 ||
+		akmp == WPA_KEY_MGMT_EPPKE ||
 		wpa_key_mgmt_sae(akmp) ||
+		wpa_key_mgmt_pqc(akmp) ||
 		wpa_key_mgmt_suite_b(akmp) ||
 		wpa_key_mgmt_fils(akmp);
 }
@@ -288,11 +331,56 @@ int wpa_use_aes_key_wrap(int akmp)
 	return akmp == WPA_KEY_MGMT_OWE ||
 		akmp == WPA_KEY_MGMT_DPP ||
 		akmp == WPA_KEY_MGMT_IEEE8021X_SHA384 ||
+		akmp == WPA_KEY_MGMT_EPPKE ||
 		wpa_key_mgmt_ft(akmp) ||
 		wpa_key_mgmt_sha256(akmp) ||
 		wpa_key_mgmt_sae(akmp) ||
+		wpa_key_mgmt_pqc(akmp) ||
 		wpa_key_mgmt_suite_b(akmp);
 }
+
+
+#ifdef CONFIG_ENC_ASSOC
+static int rsn_eapol_key_eppke_mic(const u8 *key, size_t key_len,
+				   u16 pasn_group, const u8 *buf,
+				   size_t len, u8 *mic)
+{
+	u8 hash[SHA512_MAC_LEN];
+	size_t mic_len;
+
+	switch (pasn_group) {
+	case 19:
+		wpa_printf(MSG_DEBUG, "RSN: EAPOL-Key MIC using HMAC-SHA256");
+		if (hmac_sha256(key, key_len, buf, len, hash))
+			return -1;
+		mic_len = 16;
+		break;
+#ifdef CONFIG_SHA384
+	case 20:
+		wpa_printf(MSG_DEBUG, "RSN: EAPOL-Key MIC using HMAC-SHA384");
+		if (hmac_sha384(key, key_len, buf, len, hash))
+			return -1;
+		mic_len = 24;
+		break;
+#endif /* CONFIG_SHA384 */
+#ifdef CONFIG_SHA512
+	case 21:
+		wpa_printf(MSG_DEBUG, "RSN: EAPOL-Key MIC using HMAC-SHA512");
+		if (hmac_sha512(key, key_len, buf, len, hash))
+			return -1;
+		mic_len = 32;
+		break;
+#endif /* CONFIG_SHA512 */
+	default:
+		wpa_printf(MSG_INFO, "EPPKE: Unsupported group: %u",
+			   pasn_group);
+		return -1;
+	}
+	os_memcpy(mic, hash, mic_len);
+	wpa_hexdump(MSG_DEBUG, "RSN: EAPOL-Key MIC", mic, mic_len);
+	return 0;
+}
+#endif /* CONFIG_ENC_ASSOC */
 
 
 #if defined(CONFIG_SAE) || defined(CONFIG_OWE) || defined(CONFIG_DPP)
@@ -374,7 +462,7 @@ static int rsn_eapol_key_mic_hash(const u8 *key, size_t key_len, int akmp,
  */
 int wpa_eapol_key_mic(const u8 *key, size_t key_len, int akmp,
 		      enum rsn_hash_alg hash_alg, int ver,
-		      const u8 *buf, size_t len, u8 *mic)
+		      const u8 *buf, size_t len, u8 *mic, u16 pasn_group)
 {
 	u8 hash[SHA512_MAC_LEN];
 
@@ -414,6 +502,13 @@ int wpa_eapol_key_mic(const u8 *key, size_t key_len, int akmp,
 				return -1;
 			break;
 #endif /* CONFIG_SAE */
+#ifdef CONFIG_ENC_ASSOC
+		case WPA_KEY_MGMT_EPPKE:
+			if (rsn_eapol_key_eppke_mic(key, key_len, pasn_group,
+						    buf, len, mic) < 0)
+				return -1;
+			break;
+#endif /* CONFIG_ENC_ASSOC */
 #ifdef CONFIG_SUITEB
 		case WPA_KEY_MGMT_IEEE8021X_SUITE_B:
 			wpa_printf(MSG_DEBUG,
@@ -446,6 +541,16 @@ int wpa_eapol_key_mic(const u8 *key, size_t key_len, int akmp,
 				return -1;
 			break;
 #endif /* CONFIG_DPP */
+#ifdef CONFIG_PQC
+		case WPA_KEY_MGMT_PQC_8021X:
+#ifdef CONFIG_IEEE80211R
+		case WPA_KEY_MGMT_FT_PQC_8021X:
+#endif /* CONFIG_IEEE80211R */
+			if (rsn_eapol_key_mic_hash(key, key_len, akmp, hash_alg,
+						   ver, buf, len, mic) < 0)
+				return -1;
+			break;
+#endif /* CONFIG_PQC */
 #ifdef CONFIG_SHA384
 		case WPA_KEY_MGMT_IEEE8021X_SHA384:
 #ifdef CONFIG_IEEE80211R
@@ -508,7 +613,7 @@ int wpa_pmk_to_ptk(const u8 *pmk, size_t pmk_len, const char *label,
 		   const u8 *addr1, const u8 *addr2,
 		   const u8 *nonce1, const u8 *nonce2,
 		   struct wpa_ptk *ptk, int akmp, int cipher,
-		   const u8 *z, size_t z_len, size_t kdk_len)
+		   const u8 *z, size_t z_len, size_t kdk_len, u16 pasn_group)
 {
 #define MAX_Z_LEN 66 /* with NIST P-521 */
 	u8 data[2 * ETH_ALEN + 2 * WPA_NONCE_LEN + MAX_Z_LEN];
@@ -564,7 +669,7 @@ int wpa_pmk_to_ptk(const u8 *pmk, size_t pmk_len, const char *label,
 	}
 
 	ptk->kck_len = wpa_kck_len(akmp, pmk_len);
-	ptk->kek_len = wpa_kek_len(akmp, pmk_len);
+	ptk->kek_len = wpa_kek_len(akmp, pmk_len, pasn_group);
 	ptk->tk_len = wpa_cipher_key_len(cipher);
 	ptk->kdk_len = kdk_len;
 	if (ptk->tk_len == 0) {
@@ -581,6 +686,7 @@ int wpa_pmk_to_ptk(const u8 *pmk, size_t pmk_len, const char *label,
 		if (sha384_prf(pmk, pmk_len, label, data, data_len,
 			       tmp, ptk_len) < 0)
 			return -1;
+		ptk->hash_alg = RSN_HASH_SHA384;
 #else /* CONFIG_SHA384 */
 		return -1;
 #endif /* CONFIG_SHA384 */
@@ -589,6 +695,7 @@ int wpa_pmk_to_ptk(const u8 *pmk, size_t pmk_len, const char *label,
 		if (sha256_prf(pmk, pmk_len, label, data, data_len,
 			       tmp, ptk_len) < 0)
 			return -1;
+		ptk->hash_alg = RSN_HASH_SHA256;
 #ifdef CONFIG_OWE
 	} else if (akmp == WPA_KEY_MGMT_OWE && (pmk_len == 32 ||
 						owe_ptk_workaround)) {
@@ -596,16 +703,24 @@ int wpa_pmk_to_ptk(const u8 *pmk, size_t pmk_len, const char *label,
 		if (sha256_prf(pmk, pmk_len, label, data, data_len,
 			       tmp, ptk_len) < 0)
 			return -1;
+		if (owe_ptk_workaround && pmk_len == 64)
+			ptk->hash_alg = RSN_HASH_SHA512;
+		else if (owe_ptk_workaround && pmk_len == 48)
+			ptk->hash_alg = RSN_HASH_SHA384;
+		else
+			ptk->hash_alg = RSN_HASH_SHA256;
 	} else if (akmp == WPA_KEY_MGMT_OWE && pmk_len == 48) {
 		wpa_printf(MSG_DEBUG, "WPA: PTK derivation using PRF(SHA384)");
 		if (sha384_prf(pmk, pmk_len, label, data, data_len,
 			       tmp, ptk_len) < 0)
 			return -1;
+		ptk->hash_alg = RSN_HASH_SHA384;
 	} else if (akmp == WPA_KEY_MGMT_OWE && pmk_len == 64) {
 		wpa_printf(MSG_DEBUG, "WPA: PTK derivation using PRF(SHA512)");
 		if (sha512_prf(pmk, pmk_len, label, data, data_len,
 			       tmp, ptk_len) < 0)
 			return -1;
+		ptk->hash_alg = RSN_HASH_SHA512;
 	} else if (akmp == WPA_KEY_MGMT_OWE) {
 		wpa_printf(MSG_INFO, "OWE: Unknown PMK length %u",
 			   (unsigned int) pmk_len);
@@ -673,6 +788,7 @@ int wpa_pmk_to_ptk(const u8 *pmk, size_t pmk_len, const char *label,
 		if (sha1_prf(pmk, pmk_len, label, data, data_len, tmp,
 			     ptk_len) < 0)
 			return -1;
+		ptk->hash_alg = RSN_HASH_SHA1;
 	}
 
 	wpa_printf(MSG_DEBUG, "WPA: PTK derivation - A1=" MACSTR " A2=" MACSTR,
@@ -829,7 +945,7 @@ int fils_pmk_to_ptk(const u8 *pmk, size_t pmk_len, const u8 *spa, const u8 *aa,
 		os_memcpy(pos, dhss, dhss_len);
 
 	ptk->kck_len = 0;
-	ptk->kek_len = wpa_kek_len(akmp, pmk_len);
+	ptk->kek_len = wpa_kek_len(akmp, pmk_len, PASN_GROUP_NOT_SPECIFIED);
 	ptk->tk_len = wpa_cipher_key_len(cipher);
 	if (wpa_key_mgmt_sha384(akmp))
 		*ick_len = 48;
@@ -1649,7 +1765,7 @@ int pasn_pmk_to_ptk(const u8 *pmk, size_t pmk_len,
 
 	/*
 	 * Use "EPPKE PTK Derivation" instead of “PASN PTK Derivation” for
-	 * EPPKE Authentication per IEEE P802.11bi/D4.0, 12.16.9.3.4 (PTKSA
+	 * EPPKE Authentication per IEEE Std 802.11bi-2026, 12.16.9.3.4 (PTKSA
 	 * derivation and MIC computation with EPPKE authentication). For EPPKE
 	 * MLO, the non-AP MLD MAC address is used instead of the SPA and the
 	 * AP MLD MAC address instead of the BSSID.
@@ -1760,6 +1876,190 @@ err:
 }
 
 
+size_t wpa_hash_len(enum rsn_hash_alg hash)
+{
+	switch (hash) {
+	case RSN_HASH_SHA256:
+		return SHA256_MAC_LEN;
+	case RSN_HASH_SHA384:
+		return SHA384_MAC_LEN;
+	case RSN_HASH_SHA512:
+		return SHA512_MAC_LEN;
+	default:
+		return 0;
+	}
+}
+
+
+#ifdef CONFIG_PQC
+/**
+ * pqc_pmk_to_ptk - Derive PTK from PMK for PQC cases
+ * @pmk: PMK buffer
+ * @pmk_len: Length of PMK in octets
+ * @spa: Supplicant address
+ * @aa: Authenticator address
+ * @hash: Selected hash algorithm
+ * @cipher: Negotiated pairwise cipher
+ * @dhss: Diffie-Hellman shared secret. NULL, if not used.
+ * @dhss_len: Length of dhss in octets. Zero, if dhss is NULL.
+ * @ml_kem_ss: ML-KEM shared secret (32 octets)
+ * @transcript: Transcript hash of the authentication exchange
+ * @transcript_len: Length of the transcript hash in octets
+ * @ptk: Buffer for PTK
+ * @kdk_len: Length in octets that should be derived for KDK. Can be zero.
+ * Returns: 0 on success, -1 on failure
+ */
+int pqc_pmk_to_ptk(const u8 *pmk, size_t pmk_len, const u8 *spa, const u8 *aa,
+		   enum rsn_hash_alg hash, int cipher,
+		   const u8 *dhss, size_t dhss_len, const u8 *ml_kem_ss,
+		   const u8 *transcript, size_t transcript_len,
+		   struct wpa_ptk *ptk, size_t kdk_len)
+{
+	static const char *label = "Pairwise key expansion";
+	size_t label_len = os_strlen(label);
+	u8 data[os_strlen(label) + 2 * ETH_ALEN];
+	u8 prk[SHA512_MAC_LEN];
+	u8 tmp[WPA_KCK_MAX_LEN + WPA_KEK_MAX_LEN + WPA_TK_MAX_LEN +
+	       WPA_KDK_MAX_LEN];
+	size_t hash_len;
+	const u8 *addrs[3];
+	size_t addrs_len[3];
+	unsigned int idx = 0;
+	size_t ptk_len;
+	int ret = -1;
+
+	wpa_printf(MSG_DEBUG, "PQC PMK to PTK: hash=%d", hash);
+
+	hash_len = wpa_hash_len(hash);
+	if (!hash_len) {
+		wpa_printf(MSG_DEBUG,
+			   "RSN: Unsupported hash algorithm %d for PQC PTK derivation",
+			   hash);
+		return -1;
+	}
+
+	if (!pmk || !pmk_len) {
+		wpa_printf(MSG_DEBUG, "RSN: No PMK for PTK derivation");
+		return -1;
+	}
+
+	/* IEEE P802.11bt/D1.0, 12.7.1.3: PMK_bits is the hash output length */
+	if (pmk_len != hash_len) {
+		wpa_printf(MSG_DEBUG,
+			   "RSN: Unexpected PMK length %zu for PQC PTK derivation (expected %zu)",
+			   pmk_len, hash_len);
+		return -1;
+	}
+
+	if (kdk_len > WPA_KDK_MAX_LEN) {
+		wpa_printf(MSG_DEBUG,
+			   "RSN: KDK len=%zu exceeds max supported length",
+			   kdk_len);
+		return -1;
+	}
+
+	if (!transcript || !transcript_len) {
+		wpa_printf(MSG_DEBUG,
+			   "RSN: No transcript hash for PQC PTK derivation");
+		return -1;
+	}
+
+	/* IEEE P802.11bt/D1.0, Table 12-13: KCK_bits is 128/192/256 */
+	ptk->kck_len = pmk_len / 2;
+	/* IEEE P802.11bt/D1.0, Table 12-13: KEK_bits is 128/256/256 */
+	ptk->kek_len = hash == RSN_HASH_SHA256 ? 16 : 32;
+	ptk->tk_len = wpa_cipher_key_len(cipher);
+	ptk->kdk_len = kdk_len;
+	ptk_len = ptk->kck_len + ptk->kek_len + ptk->tk_len + ptk->kdk_len;
+	ptk->hash_alg = hash;
+
+	/*
+	 * PRK = HKDF-Extract(T, EPHss || IKM)
+	 * Where EPHss is:
+	 * - MLKEMss for PQC profile 0
+	 * - DHss || MLKEMss for PQC profile 1, 2 and 3
+	 * Where IKM is:
+	 * - PMK-R1 for FT
+	 * - PMK otherwise
+	 */
+	if (dhss && dhss_len) {
+		addrs[idx] = dhss;
+		addrs_len[idx] = dhss_len;
+		idx++;
+	}
+
+	if (!ml_kem_ss) {
+		wpa_printf(MSG_DEBUG, "RSN: No MLKEMss for PQC PTK derivation");
+		return -1;
+	}
+	addrs[idx] = ml_kem_ss;
+	addrs_len[idx] = CRYPTO_ML_KEM_SS_LEN;
+	idx++;
+
+	addrs[idx] = pmk;
+	addrs_len[idx] = pmk_len;
+	idx++;
+
+	if (hkdf_extract(hash_len, transcript, transcript_len,
+			 idx, addrs, addrs_len, prk) < 0) {
+		wpa_printf(MSG_DEBUG,
+			   "RSN: HKDF-Extract failed for PQC PMK to PTK");
+		goto err;
+	}
+
+
+	/*
+	 * PTK = HKDF-Expand(PRK, Pairwise key expansion" || SPA || AA,
+	 *		     Length)
+	 */
+	os_memcpy(data, label, label_len);
+	os_memcpy(data + label_len, spa, ETH_ALEN);
+	os_memcpy(data + label_len + ETH_ALEN, aa, ETH_ALEN);
+
+	if (hkdf_expand_bin(hash_len, prk, hash_len, data, sizeof(data),
+			    tmp, ptk_len) < 0) {
+		wpa_printf(MSG_DEBUG,
+			   "RSN: HKDF-Expand failed for PQC PMK to PTK");
+		goto err;
+	}
+
+	wpa_printf(MSG_DEBUG,
+		   "RSN: PQC: PTK derivation - SPA=" MACSTR " AA=" MACSTR,
+		   MAC2STR(spa), MAC2STR(aa));
+	wpa_hexdump_key(MSG_DEBUG, "RSN: PQC: PMK", pmk, pmk_len);
+	wpa_hexdump_key(MSG_DEBUG, "RSN: PQC: T", transcript, transcript_len);
+	wpa_hexdump_key(MSG_DEBUG, "RSN: PQC: PTK", tmp, ptk_len);
+
+	os_memcpy(ptk->kck, tmp, ptk->kck_len);
+	wpa_hexdump_key(MSG_DEBUG, "RSN: PQC: KCK", ptk->kck, ptk->kck_len);
+
+	os_memcpy(ptk->kek, tmp + ptk->kck_len, ptk->kek_len);
+	wpa_hexdump_key(MSG_DEBUG, "RSN: PQC: KEK", ptk->kek, ptk->kek_len);
+
+	os_memcpy(ptk->tk, tmp + ptk->kck_len + ptk->kek_len, ptk->tk_len);
+	wpa_hexdump_key(MSG_DEBUG, "RSN: PQC: TK", ptk->tk, ptk->tk_len);
+
+	if (kdk_len) {
+		os_memcpy(ptk->kdk, tmp + ptk->kck_len + ptk->kek_len +
+			  ptk->tk_len, ptk->kdk_len);
+		wpa_hexdump_key(MSG_DEBUG,
+				"RSN: PQC: KDK", ptk->kdk, ptk->kdk_len);
+	}
+
+	ptk->kek2_len = 0;
+	ptk->kck2_len = 0;
+
+	ptk->ptk_len = ptk_len;
+	ret = 0;
+
+err:
+	forced_memzero(tmp, sizeof(tmp));
+	forced_memzero(prk, sizeof(prk));
+
+	return ret;
+}
+#endif /* CONFIG_PQC */
+
 /*
  * pasn_mic_len - Returns the MIC length for PASN authentication
  * @alg: Selected hash algorithm from pasn_pmk_to_ptk()
@@ -1844,13 +2144,15 @@ int wpa_auth_802_1x_pmk_to_ptk(const u8 *pmk, size_t pmk_len, const u8 *spa,
 {
 	return wpa_pmk_to_ptk(pmk, pmk_len, "Pairwise key expansion",
 			      spa, aa, snonce, anonce, ptk, akmp,
-			      cipher, dhss, dhss_len, kdk_len);
+			      cipher, dhss, dhss_len, kdk_len,
+			      PASN_GROUP_NOT_SPECIFIED);
 }
 
 
 /**
  * wpa_auth_8021x_mic - Calculate IEEE 802.1X in Authentication frames  MIC
  * @akmp: Negotiated key management protocol
+ * @hash_alg: Hash algorithm to use for MIC calculation
  * @kck: The key confirmation key from 802.1X exchange
  * @kck_len: KCK length in octets
  * @addr1: Authenticator address
@@ -1874,7 +2176,8 @@ int wpa_auth_802_1x_pmk_to_ptk(const u8 *pmk, size_t pmk_len, const u8 *spa,
  *
  * HMAC-HASH (PTK-KCK, AA || SPA || RSNE || RSNXE || Frame Data)
  */
-int wpa_auth_8021x_mic(int akmp, const u8 *kck, size_t kck_len, const u8 *addr1,
+int wpa_auth_8021x_mic(int akmp, enum rsn_hash_alg hash_alg,
+		       const u8 *kck, size_t kck_len, const u8 *addr1,
 		       const u8 *addr2, const u8 *data, size_t data_len,
 		       const u8 *frame, size_t frame_len, u8 *mic)
 {
@@ -1917,7 +2220,15 @@ int wpa_auth_8021x_mic(int akmp, const u8 *kck, size_t kck_len, const u8 *addr1,
 	}
 
 	wpa_hexdump_key(MSG_DEBUG, "MIC: buf", buf, buf_len);
-	if (wpa_key_mgmt_sha384(akmp)) {
+
+	if (hash_alg == RSN_HASH_SHA512) {
+		wpa_printf(MSG_DEBUG, "MIC: HMAC-SHA512");
+		mic_len = 32;
+
+		if (hmac_sha512(kck, kck_len, buf, buf_len, mic) < 0)
+			goto out;
+	} else if (hash_alg == RSN_HASH_SHA384 ||
+		   wpa_key_mgmt_sha384(akmp)) {
 		wpa_printf(MSG_DEBUG, "MIC: HMAC-SHA384");
 		mic_len = 24;
 
@@ -2234,7 +2545,7 @@ int wpa_parse_wpa_ie_rsn(const u8 *rsn_ie, size_t rsn_ie_len,
 		count = WPA_GET_LE16(pos);
 		pos += 2;
 		left -= 2;
-		if (count == 0 || count > left / RSN_SELECTOR_LEN) {
+		if (count > left / RSN_SELECTOR_LEN) {
 			wpa_printf(MSG_DEBUG, "%s: ie count botch (key mgmt), "
 				   "count %u left %u", __func__, count, left);
 			return -6;
@@ -2739,7 +3050,7 @@ int wpa_pmk_r1_to_ptk(const u8 *pmk_r1, size_t pmk_r1_len,
 
 	ptk->kck_len = wpa_kck_len(akmp, key_len);
 	ptk->kck2_len = wpa_kck2_len(akmp);
-	ptk->kek_len = wpa_kek_len(akmp, key_len);
+	ptk->kek_len = wpa_kek_len(akmp, key_len, PASN_GROUP_NOT_SPECIFIED);
 	ptk->kek2_len = wpa_kek2_len(akmp);
 	ptk->tk_len = wpa_cipher_key_len(cipher);
 	ptk->kdk_len = kdk_len;
@@ -2849,6 +3160,7 @@ int wpa_pmk_r1_to_ptk(const u8 *pmk_r1, size_t pmk_r1_len,
  * @spa: Supplicant address
  * @pmkid: Buffer for PMKID
  * @akmp: Negotiated key management protocol
+ * @alg: Hash algorithm
  *
  * IEEE Std 802.11-2016 - 12.7.1.3 Pairwise key hierarchy
  * AKM: 00-0F-AC:3, 00-0F-AC:5, 00-0F-AC:6, 00-0F-AC:14, 00-0F-AC:16
@@ -2863,24 +3175,29 @@ int wpa_pmk_r1_to_ptk(const u8 *pmk_r1, size_t pmk_r1_len,
  * PMKID = Truncate-128(HMAC-SHA-1(PMK, "PMK Name" || AA || SPA))
  */
 void rsn_pmkid(const u8 *pmk, size_t pmk_len, const u8 *aa, const u8 *spa,
-	       u8 *pmkid, int akmp)
+	       u8 *pmkid, int akmp, enum rsn_hash_alg alg)
 {
 	char *title = "PMK Name";
 	const u8 *addr[3];
 	const size_t len[3] = { 8, ETH_ALEN, ETH_ALEN };
-	unsigned char hash[SHA384_MAC_LEN];
+	unsigned char hash[SHA512_MAC_LEN];
 
 	addr[0] = (u8 *) title;
 	addr[1] = aa;
 	addr[2] = spa;
 
 	if (0) {
+#ifdef CONFIG_SHA512
+	} else if (alg == RSN_HASH_SHA512) {
+		wpa_printf(MSG_DEBUG, "RSN: Derive PMKID using HMAC-SHA-512");
+		hmac_sha512_vector(pmk, pmk_len, 3, addr, len, hash);
+#endif /* CONFIG_SHA512 */
 #if defined(CONFIG_FILS) || defined(CONFIG_SHA384)
-	} else if (wpa_key_mgmt_sha384(akmp)) {
+	} else if (alg == RSN_HASH_SHA384 || wpa_key_mgmt_sha384(akmp)) {
 		wpa_printf(MSG_DEBUG, "RSN: Derive PMKID using HMAC-SHA-384");
 		hmac_sha384_vector(pmk, pmk_len, 3, addr, len, hash);
 #endif /* CONFIG_FILS || CONFIG_SHA384 */
-	} else if (wpa_key_mgmt_sha256(akmp)) {
+	} else if (alg == RSN_HASH_SHA256 || wpa_key_mgmt_sha256(akmp)) {
 		wpa_printf(MSG_DEBUG, "RSN: Derive PMKID using HMAC-SHA-256");
 		hmac_sha256_vector(pmk, pmk_len, 3, addr, len, hash);
 	} else {
@@ -2968,7 +3285,7 @@ int rsn_pmkid_suite_b_192(const u8 *kck, size_t kck_len, const u8 *aa,
  * @pmkid: Buffer for returning PMKID
  * Returns: 0 on success, -1 on failure
  *
- * IEEE P802.11bi/D4.0, 12.16.7.2 (PMKID privacy)
+ * IEEE Std 802.11bi-2026, 12.16.7.2 (PMKID privacy)
  * PMKID = Truncate-128(Hash("PMK Name" || PMKIDANonce || PMKIDSNonce))
  */
 int rsn_pmkid_privacy(const u8 *pmkid_anonce, const u8 *pmkid_snonce,
@@ -3135,6 +3452,10 @@ const char * wpa_key_mgmt_txt(int key_mgmt, int proto)
 		return "WPA2-EAP-SHA384";
 	case WPA_KEY_MGMT_EPPKE:
 		return "EPPKE";
+	case WPA_KEY_MGMT_PQC_8021X:
+		return "EAP-PQC";
+	case WPA_KEY_MGMT_FT_PQC_8021X:
+		return "FT-EAP-PQC";
 	default:
 		return "UNKNOWN";
 	}
@@ -3191,6 +3512,10 @@ u32 wpa_akm_to_suite(int akm)
 #endif /* CONFIG_PASN */
 	if (akm & WPA_KEY_MGMT_EPPKE)
 		return RSN_AUTH_KEY_MGMT_EPPKE;
+	if (akm & WPA_KEY_MGMT_FT_PQC_8021X)
+		return RSN_AUTH_KEY_MGMT_FT_802_1X_PQC;
+	if (akm & WPA_KEY_MGMT_PQC_8021X)
+		return RSN_AUTH_KEY_MGMT_802_1X_PQC;
 	return 0;
 }
 
@@ -3238,13 +3563,15 @@ int wpa_compare_rsn_ie(int ft_initial_assoc,
  * @rsne1_len: Length of the first RSNE
  * @rsnee2: Pointer to second RSNE (with element ID and length)
  * @rsne2_len: Length of the second RSNE
+ * @pqc_sec_prof: Whether a PQC security profile is being used
  * Returns: 0 if parameters match, -1 otherwise
  *
  * Compare the security parameters (proto, ciphers, key_mgmt)
  * of two RSN IEs.
  */
 int wpa_compare_rsne_params(const u8 *rsne1, size_t rsne1_len,
-			    const u8 *rsne2, size_t rsne2_len)
+			    const u8 *rsne2, size_t rsne2_len,
+			    bool pqc_sec_prof)
 {
 	struct wpa_ie_data rsn1, rsn2;
 
@@ -3254,6 +3581,15 @@ int wpa_compare_rsne_params(const u8 *rsne1, size_t rsne1_len,
 	if (wpa_parse_wpa_ie_rsn(rsne1, rsne1_len, &rsn1) < 0 ||
 	    wpa_parse_wpa_ie_rsn(rsne2, rsne2_len, &rsn2) < 0)
 		return -1;
+
+	if (pqc_sec_prof) {
+		/* PQC AKMs are not required to be included in the RSNE, so mask
+		 * them out from the comparison below.*/
+		rsn1.key_mgmt &= ~(WPA_KEY_MGMT_PQC_8021X |
+				   WPA_KEY_MGMT_FT_PQC_8021X);
+		rsn2.key_mgmt &= ~(WPA_KEY_MGMT_PQC_8021X |
+				   WPA_KEY_MGMT_FT_PQC_8021X);
+	}
 
 	if (rsn1.proto == rsn2.proto &&
 	    rsn1.pairwise_cipher == rsn2.pairwise_cipher &&
@@ -4173,6 +4509,15 @@ int wpa_parse_kde_ies(const u8 *buf, size_t len, struct wpa_eapol_ie_parse *ie)
 			   pos[2] == WLAN_EID_EXT_EHT_CAPABILITIES) {
 			ie->eht_capabilities = pos + 3;
 			ie->eht_capab_len = pos[1] - 1;
+		} else if (*pos == WLAN_EID_EXTENSION &&
+			   pos[1] >= 3 &&
+			   pos[2] == WLAN_EID_EXT_SECURITY_PROFILE) {
+			ie->security_profile = pos;
+			ie->security_profile_len = dlen;
+			wpa_hexdump(MSG_DEBUG,
+				    "WPA: Security Profile element in EAPOL-Key",
+				    ie->security_profile,
+				    ie->security_profile_len);
 		} else if (*pos == WLAN_EID_QOS && pos[1] >= 1) {
 			ie->qosinfo = pos[2];
 		} else if (*pos == WLAN_EID_SUPPORTED_CHANNELS) {
@@ -4217,6 +4562,30 @@ int wpa_parse_kde_ies(const u8 *buf, size_t len, struct wpa_eapol_ie_parse *ie)
 
 	return ret;
 }
+
+
+#ifdef CONFIG_TESTING_OPTIONS
+int wpa_rsne_inject_random_pmkids(u8 **pos, unsigned int count)
+{
+	unsigned int i;
+
+	wpa_printf(MSG_INFO, "TESTING: Inject %u random PMKID(s) into RSNE",
+		   count);
+	WPA_PUT_LE16(*pos, count);
+	*pos += 2;
+	for (i = 0; i < count; i++) {
+		if (random_get_bytes(*pos, PMKID_LEN) < 0) {
+			wpa_printf(MSG_WARNING,
+				   "TESTING: Failed to generate random PMKID");
+			return -1;
+		}
+		wpa_hexdump(MSG_DEBUG, "TESTING: Random PMKID",
+			    *pos, PMKID_LEN);
+		*pos += PMKID_LEN;
+	}
+	return 0;
+}
+#endif /* CONFIG_TESTING_OPTIONS */
 
 
 #ifdef CONFIG_PASN
@@ -4266,8 +4635,11 @@ void wpa_pasn_build_auth_header(struct wpabuf *buf, const u8 *bssid,
  * @pmkid: Optional PMKID. Can be NULL.
  * @akmp: Authentication and key management protocol
  * @cipher: The cipher suite
+ * @random_pmkid_count: Number of random PMKIDs to add; only for testing
+ * purposes
  */
-int wpa_pasn_add_rsne(struct wpabuf *buf, const u8 *pmkid, int akmp, int cipher)
+int wpa_pasn_add_rsne(struct wpabuf *buf, const u8 *pmkid, int akmp, int cipher,
+		      unsigned int random_pmkid_count)
 {
 	struct rsn_ie_hdr *hdr;
 	u32 suite;
@@ -4280,6 +4652,8 @@ int wpa_pasn_add_rsne(struct wpabuf *buf, const u8 *pmkid, int akmp, int cipher)
 	rsne_len = sizeof(*hdr) + RSN_SELECTOR_LEN +
 		2 + RSN_SELECTOR_LEN + 2 + RSN_SELECTOR_LEN +
 		2 + RSN_SELECTOR_LEN + 2 + (pmkid ? PMKID_LEN : 0);
+	if (!pmkid && random_pmkid_count > 0)
+		rsne_len += 2 + random_pmkid_count * PMKID_LEN;
 
 	if (wpabuf_tailroom(buf) < rsne_len)
 		return -1;
@@ -4311,7 +4685,7 @@ int wpa_pasn_add_rsne(struct wpabuf *buf, const u8 *pmkid, int akmp, int cipher)
 #ifdef CONFIG_ENC_ASSOC
 	case WPA_KEY_MGMT_EPPKE:
 		/* EPPKE without base AKM: EPPKE AKMP is used as the selected
-		 * AKMP per IEEE P802.11bi/D4.0, 12.16.9.1. */
+		 * AKMP per IEEE Std 802.11bi-2026, 12.16.9.1. */
 		RSN_SELECTOR_PUT(pos, RSN_AUTH_KEY_MGMT_EPPKE);
 		break;
 #endif /* CONFIG_ENC_ASSOC */
@@ -4353,6 +4727,12 @@ int wpa_pasn_add_rsne(struct wpabuf *buf, const u8 *pmkid, int akmp, int cipher)
 	WPA_PUT_LE16(pos, capab);
 	pos += 2;
 
+#ifdef CONFIG_TESTING_OPTIONS
+	if (!pmkid && random_pmkid_count > 0) {
+		if (wpa_rsne_inject_random_pmkids(&pos, random_pmkid_count) < 0)
+			return -1;
+	} else
+#endif /* CONFIG_TESTING_OPTIONS */
 	if (pmkid) {
 		wpa_printf(MSG_DEBUG, "PASN: Adding PMKID");
 
@@ -4542,6 +4922,7 @@ int wpa_pasn_validate_rsne(const struct wpa_ie_data *data, bool is_eppke)
 #ifdef CONFIG_SAE
 	case WPA_KEY_MGMT_SAE:
 	case WPA_KEY_MGMT_SAE_EXT_KEY:
+	case WPA_KEY_MGMT_FT_SAE_EXT_KEY:
 	/* fall through */
 #endif /* CONFIG_SAE */
 #ifdef CONFIG_FILS
@@ -4561,7 +4942,7 @@ int wpa_pasn_validate_rsne(const struct wpa_ie_data *data, bool is_eppke)
 	case WPA_KEY_MGMT_EPPKE:
 		/* EPPKE AKMP is used when EPPKE is performed without a base
 		 * AKM (no mutual authentication). This is only valid for EPPKE
-		 * authentication per IEEE P802.11bi/D4.0, 12.16.9.1. */
+		 * authentication per IEEE Std 802.11bi-2026, 12.16.9.1. */
 		if (!is_eppke) {
 			wpa_printf(MSG_INFO,
 				   "PASN: EPPKE AKM not allowed for PASN");
@@ -4788,9 +5169,13 @@ bool rsn_is_snonce_cookie(const u8 *snonce)
 void wpa_add_supported_groups(struct wpabuf *buf, const int *groups)
 {
 	unsigned int count, i;
+	static const int default_groups[] = { 19, 0 };
 
-	if (!buf || !groups)
+	if (!buf)
 		return;
+
+	if (!groups)
+		groups = default_groups;
 
 	count = int_array_len(groups);
 	if (wpabuf_tailroom(buf) < 2 + 1 + count * 2)
@@ -4802,3 +5187,247 @@ void wpa_add_supported_groups(struct wpabuf *buf, const int *groups)
 	for (i = 0; i < count; i++)
 		wpabuf_put_le16(buf, groups[i]);
 }
+
+
+static const struct security_profile_entry
+security_profile_table[] = {
+	/* number, key_mgmt, pairwise_cipher, ieee8021x_auth_frame,
+	 * assoc_frame_encrypt, pmksa_caching_privacy */
+
+	/* 0: EPPKE (AKM 29), unauth‑EPPKE allowed */
+	{ 0, WPA_KEY_MGMT_EPPKE, WPA_CIPHER_GCMP_256, false, true, true, -1 },
+
+	/* 1: EPPKE + SAE (AKM 29+24) */
+	{ 1, WPA_KEY_MGMT_EPPKE | WPA_KEY_MGMT_SAE_EXT_KEY,
+	  WPA_CIPHER_GCMP_256, false, true, true, -1 },
+
+	/* 2: EPPKE + FT‑SAE (AKM 29+25) */
+	{ 2, WPA_KEY_MGMT_EPPKE | WPA_KEY_MGMT_FT_SAE_EXT_KEY,
+	  WPA_CIPHER_GCMP_256, false, true, true, -1 },
+
+	/* 3: EPP 802.1X (AKM 5) */
+	{ 3, WPA_KEY_MGMT_IEEE8021X_SHA256, WPA_CIPHER_GCMP_256,
+	  true, true, true, -1 },
+
+	/* 4: EPP FT‑802.1X (AKM 3) */
+	{ 4, WPA_KEY_MGMT_FT_IEEE8021X, WPA_CIPHER_GCMP_256, true, true, true,
+	  -1 },
+
+	/* 5: EPP 802.1X (AKM 23) */
+	{ 5, WPA_KEY_MGMT_IEEE8021X_SHA384, WPA_CIPHER_GCMP_256,
+	  true, true, true, -1 },
+
+	/* 6: EPP FT‑802.1X (AKM 22) */
+	{ 6, WPA_KEY_MGMT_FT_IEEE8021X_SHA384, WPA_CIPHER_GCMP_256,
+	  true, true, true, -1 },
+
+	/* 7: EPP 802.1X (AKM 12) */
+	{ 7, WPA_KEY_MGMT_IEEE8021X_SUITE_B_192,  WPA_CIPHER_GCMP_256,
+	  true, true, true, -1 },
+
+	/* 8: OWE (AKM 18) */
+	{ 8, WPA_KEY_MGMT_OWE, WPA_CIPHER_GCMP_256, false, false, false, -1 },
+
+	/* 9: SAE (AKM 24) */
+	{ 9, WPA_KEY_MGMT_SAE_EXT_KEY, WPA_CIPHER_GCMP_256,
+	  false, false, false, -1 },
+
+#ifdef CONFIG_PQC
+	/* 16: PQC 802.1X (AKM 31), no ECP, SHA-512, ML-KEM-1024 */
+	{ SEC_PROF_8021X_PQC_0, WPA_KEY_MGMT_PQC_8021X, WPA_CIPHER_GCMP_256,
+	  true, true, true, PQC_PROFILE_ML_KEM_1024 },
+
+	/* 17: PQC 802.1X (AKM 31), P-256, SHA-256, ML-KEM-512 */
+	{ SEC_PROF_8021X_PQC_1, WPA_KEY_MGMT_PQC_8021X, WPA_CIPHER_GCMP_256,
+	  true, true, true, PQC_PROFILE_ECP_19_ML_KEM_512 },
+
+	/* 18: PQC 802.1X (AKM 31), P-384, SHA-384, ML-KEM-768 */
+	{ SEC_PROF_8021X_PQC_2, WPA_KEY_MGMT_PQC_8021X, WPA_CIPHER_GCMP_256,
+	  true, true, true, PQC_PROFILE_ECP_20_ML_KEM_768 },
+
+	/* 19: PQC 802.1X (AKM 31), P-521, SHA-512, ML-KEM-1024 */
+	{ SEC_PROF_8021X_PQC_3, WPA_KEY_MGMT_PQC_8021X, WPA_CIPHER_GCMP_256,
+	  true, true, true, PQC_PROFILE_ECP_21_ML_KEM_1024 },
+
+	/* 20: FT PQC 802.1X (AKM 32), no ECP, SHA-512, ML-KEM-1024 */
+	{ SEC_PROF_8021X_FT_PQC_0, WPA_KEY_MGMT_FT_PQC_8021X,
+	  WPA_CIPHER_GCMP_256, true, true, true, PQC_PROFILE_ML_KEM_1024 },
+
+	/* 21: FT PQC 802.1X (AKM 32), P-256, SHA-256, ML-KEM-512 */
+	{ SEC_PROF_8021X_FT_PQC_1, WPA_KEY_MGMT_FT_PQC_8021X,
+	  WPA_CIPHER_GCMP_256, true, true, true,
+	  PQC_PROFILE_ECP_19_ML_KEM_512 },
+
+	/* 22: FT PQC 802.1X (AKM 32), P-384, SHA-384, ML-KEM-768 */
+	{ SEC_PROF_8021X_FT_PQC_2, WPA_KEY_MGMT_FT_PQC_8021X,
+	  WPA_CIPHER_GCMP_256, true, true, true,
+	  PQC_PROFILE_ECP_20_ML_KEM_768 },
+
+	/* 23: FT PQC 802.1X (AKM 32), P-521, SHA-512, ML-KEM-1024 */
+	{ SEC_PROF_8021X_FT_PQC_3, WPA_KEY_MGMT_FT_PQC_8021X,
+	  WPA_CIPHER_GCMP_256, true, true, true,
+	  PQC_PROFILE_ECP_21_ML_KEM_1024 },
+#endif /* CONFIG_PQC */
+};
+
+
+/**
+ * sec_prof_implied_key_mgmt - Derive implied key_mgmt from security profiles
+ * @profiles: -1 terminated int array of enabled security profile numbers
+ * Returns: Union of all AKMs defined by the enabled security profiles
+ */
+int sec_prof_implied_key_mgmt(const int *profiles)
+{
+	int i, implied = 0;
+
+	if (!profiles)
+		return 0;
+
+	for (i = 0; profiles[i] >= 0; i++) {
+		const struct security_profile_entry *sp;
+
+		sp = sec_prof_get(profiles[i]);
+		if (sp)
+			implied |= sp->key_mgmt;
+	}
+
+	return implied;
+}
+
+
+/**
+ * sec_prof_list_includes - Check whether a security profile is enabled
+ * @profiles: -1 terminated integer array of security profile numbers
+ * @num: Security profile number to check for inclusion in @profiles
+ * Returns: Whether @num is included in @profiles
+ */
+bool sec_prof_list_includes(const int *profiles, int num)
+{
+	int i;
+
+	for (i = 0; profiles && profiles[i] >= 0; i++) {
+		if (profiles[i] == num)
+			return true;
+	}
+
+	return false;
+}
+
+
+const struct security_profile_entry * sec_prof_get(int p)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(security_profile_table); i++) {
+		const struct security_profile_entry *sp;
+
+		sp = &security_profile_table[i];
+		if (sp->number == p)
+			return sp;
+	}
+
+	return NULL;
+}
+
+
+#ifdef CONFIG_PQC
+
+/*
+ * Global table of PQC profiles as defined in IEEE P802.11bt/D1.0,
+ * Table 12-aa1 (PQC profiles).
+ */
+static const struct ieee80211_pqc_profile g_pqc_profiles[] = {
+	{ PQC_PROFILE_ML_KEM_1024, 0, RSN_HASH_SHA512, CRYPTO_ML_KEM_1024 },
+	{ PQC_PROFILE_ECP_19_ML_KEM_512, 19, RSN_HASH_SHA256,
+	  CRYPTO_ML_KEM_512 },
+	{ PQC_PROFILE_ECP_20_ML_KEM_768, 20, RSN_HASH_SHA384,
+	  CRYPTO_ML_KEM_768 },
+	{ PQC_PROFILE_ECP_21_ML_KEM_1024, 21, RSN_HASH_SHA512,
+	  CRYPTO_ML_KEM_1024 },
+	{ PQC_PROFILE_NONE, 0, 0, 0 }
+};
+
+
+const struct ieee80211_pqc_profile *
+pqc_profile_get(int security_profile_num)
+{
+	const struct security_profile_entry *sp =
+		sec_prof_get(security_profile_num);
+	int i;
+
+	if (!sp || sp->pqc_profile < 0) {
+		wpa_printf(MSG_ERROR,
+			   "Invalid PQC security profile number: %u",
+			   security_profile_num);
+		return NULL;
+	}
+
+	for (i = 0; g_pqc_profiles[i].number != PQC_PROFILE_NONE; i++) {
+		if (g_pqc_profiles[i].number == sp->pqc_profile)
+			return &g_pqc_profiles[i];
+	}
+
+	return NULL;
+}
+
+#endif /* CONFIG_PQC */
+
+
+#if defined(CONFIG_SAE) || defined(CONFIG_PQC)
+
+int hkdf_extract(size_t hash_len, const u8 *salt, size_t salt_len,
+		 size_t num_elem, const u8 *addr[], const size_t len[],
+		 u8 *prk)
+{
+#ifdef CONFIG_SHA256
+	if (hash_len == 32)
+		return hmac_sha256_vector(salt, salt_len, num_elem, addr, len,
+					  prk);
+#endif /* CONFIG_SHA256 */
+#ifdef CONFIG_SHA384
+	if (hash_len == 48)
+		return hmac_sha384_vector(salt, salt_len, num_elem, addr, len,
+					  prk);
+#endif /* CONFIG_SHA384 */
+#ifdef CONFIG_SHA512
+	if (hash_len == 64)
+		return hmac_sha512_vector(salt, salt_len, num_elem, addr, len,
+					  prk);
+#endif /* CONFIG_SHA512 */
+	return -1;
+}
+
+
+int hkdf_expand_bin(size_t hash_len, const u8 *prk, size_t prk_len,
+		    const u8 *info, size_t info_len, u8 *okm, size_t okm_len)
+{
+#ifdef CONFIG_SHA256
+	if (hash_len == 32)
+		return hmac_sha256_kdf(prk, prk_len, NULL,
+				       (const u8 *) info, info_len,
+				       okm, okm_len);
+#endif /* CONFIG_SHA256 */
+#ifdef CONFIG_SHA384
+	if (hash_len == 48)
+		return hmac_sha384_kdf(prk, prk_len, NULL,
+				       (const u8 *) info, info_len,
+				       okm, okm_len);
+#endif /* CONFIG_SHA384 */
+#ifdef CONFIG_SHA512
+	if (hash_len == 64)
+		return hmac_sha512_kdf(prk, prk_len, NULL,
+				       (const u8 *) info, info_len,
+				       okm, okm_len);
+#endif /* CONFIG_SHA512 */
+	return -1;
+}
+
+
+int hkdf_expand(size_t hash_len, const u8 *prk, size_t prk_len,
+		const char *info, u8 *okm, size_t okm_len)
+{
+	return hkdf_expand_bin(hash_len, prk, prk_len, (const u8 *) info,
+			       os_strlen(info), okm, okm_len);
+}
+
+#endif /* CONFIG_SAE || CONFIG_PQC */

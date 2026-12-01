@@ -9,6 +9,7 @@
 #include "utils/includes.h"
 
 #include "utils/common.h"
+#include "utils/eloop.h"
 #include "common/ieee802_11_defs.h"
 #include "common/ieee802_11_common.h"
 #include "common/wpa_ctrl.h"
@@ -26,6 +27,32 @@
 
 #define MAX_TFS_IE_LEN  1024
 #define WNM_MAX_NEIGHBOR_REPORT 10
+
+
+/*
+ * Per-band minimum acceptable signal levels used as an additional
+ * pre-scan-check discard in wnm_scan_process(). 6 GHz APs typically
+ * transmit at lower EIRP than 5 GHz (Low Power Indoor limits in
+ * particular), and path loss is higher on 6 GHz for the same distance,
+ * so the acceptable RSSI floor is band-dependent. The values below
+ * correspond to a rate/margin combination well above the noise floor
+ * on each band; a candidate cached below this level is treated as
+ * "not worth roaming to without more evidence" for the pre-scan step
+ * and a scan is requested instead. The main accept decision still
+ * flows through wpa_supplicant_need_to_roam_within_ess().
+ */
+#define WNM_BSS_ACCEPTABLE_SIGNAL_2GHZ (-80)
+#define WNM_BSS_ACCEPTABLE_SIGNAL_5GHZ (-75)
+#define WNM_BSS_ACCEPTABLE_SIGNAL_6GHZ (-70)
+
+static int wnm_min_acceptable_signal(int freq)
+{
+	if (is_6ghz_freq(freq))
+		return WNM_BSS_ACCEPTABLE_SIGNAL_6GHZ;
+	if (is_5ghz_freq(freq))
+		return WNM_BSS_ACCEPTABLE_SIGNAL_5GHZ;
+	return WNM_BSS_ACCEPTABLE_SIGNAL_2GHZ;
+}
 
 
 /* get the TFS IE from driver */
@@ -48,6 +75,20 @@ static int ieee80211_11_set_tfs_ie(struct wpa_supplicant *wpa_s,
 	wpa_printf(MSG_DEBUG, "%s: TFS set operation %d", __func__, oper);
 
 	return wpa_drv_wnm_oper(wpa_s, oper, addr, (u8 *) buf, &len);
+}
+
+
+static void wnmsleep_mode_exit_timeout(void *eloop_ctx, void *sock_ctx)
+{
+	struct wpa_supplicant *wpa_s = eloop_ctx;
+
+	if (wpa_s->wpa_state <= WPA_ASSOCIATED ||
+	    wpa_s->wnmsleep_state != WNM_SLEEP_WAIT_RESP_EXIT)
+		return;
+
+	wpa_printf(MSG_INFO,
+		   "WNM: Timeout on WNM Sleep Mode Response (exit) - deauthenticate");
+	wpa_supplicant_deauthenticate(wpa_s, WLAN_REASON_DEAUTH_LEAVING);
 }
 
 
@@ -189,11 +230,17 @@ int ieee802_11_send_wnmsleep_req(struct wpa_supplicant *wpa_s,
 	res = wpa_drv_send_action(wpa_s, wpa_s->assoc_freq, 0, wpa_s->bssid,
 				  wpa_s->own_addr, wpa_s->bssid,
 				  &mgmt->u.action.category, len, 0);
-	if (res < 0)
+	if (res < 0) {
 		wpa_printf(MSG_DEBUG, "Failed to send WNM-Sleep Request "
 			   "(action=%d, intval=%d)", action, intval);
-	else
-		wpa_s->wnmsleep_used = 1;
+	} else if (action == WNM_SLEEP_MODE_ENTER) {
+		wpa_s->wnmsleep_state = WNM_SLEEP_WAIT_RESP_ENTER;
+	} else if (action == WNM_SLEEP_MODE_EXIT) {
+		wpa_s->wnmsleep_state = WNM_SLEEP_WAIT_RESP_EXIT;
+		eloop_cancel_timeout(wnmsleep_mode_exit_timeout, wpa_s, NULL);
+		eloop_register_timeout(5, 0, wnmsleep_mode_exit_timeout,
+				       wpa_s, NULL);
+	}
 
 	os_free(wnmsleep_ie);
 	os_free(wnmtfs_ie);
@@ -208,6 +255,8 @@ static void wnm_sleep_mode_enter_success(struct wpa_supplicant *wpa_s,
 					 const u8 *tfsresp_ie_start,
 					 const u8 *tfsresp_ie_end)
 {
+	wpa_sm_notify_wnm_sleep_mode(wpa_s->wpa, true);
+
 	wpa_drv_wnm_oper(wpa_s, WNM_SLEEP_ENTER_CONFIRM,
 			 wpa_s->bssid, NULL, NULL);
 	/* remove GTK/IGTK ?? */
@@ -234,6 +283,8 @@ static void wnm_sleep_mode_exit_success(struct wpa_supplicant *wpa_s,
 {
 	u8 *ptr, *end;
 	u8 gtk_len;
+
+	wpa_sm_notify_wnm_sleep_mode(wpa_s->wpa, false);
 
 	wpa_drv_wnm_oper(wpa_s, WNM_SLEEP_EXIT_CONFIRM,  wpa_s->bssid,
 			 NULL, NULL);
@@ -269,7 +320,8 @@ static void wnm_sleep_mode_exit_success(struct wpa_supplicant *wpa_s,
 			}
 			gtk_len = *(ptr + 4);
 			if (ptr[1] < 11 + gtk_len ||
-			    gtk_len < 5 || gtk_len > 32) {
+			    gtk_len !=
+			    wpa_cipher_key_len(wpa_s->group_cipher)) {
 				wpa_printf(MSG_DEBUG, "WNM: Invalid GTK "
 					   "subelem");
 				break;
@@ -278,27 +330,27 @@ static void wnm_sleep_mode_exit_success(struct wpa_supplicant *wpa_s,
 				wpa_s->wpa,
 				WNM_SLEEP_SUBELEM_GTK,
 				ptr);
-			ptr += 13 + gtk_len;
 		} else if (*ptr == WNM_SLEEP_SUBELEM_IGTK) {
-			if (ptr[1] < 2 + 6 + WPA_IGTK_LEN) {
+			if (ptr[1] < 2 + 6 +
+			    wpa_cipher_key_len(wpa_s->mgmt_group_cipher)) {
 				wpa_printf(MSG_DEBUG, "WNM: Too short IGTK "
 					   "subelem");
 				break;
 			}
 			wpa_wnmsleep_install_key(wpa_s->wpa,
 						 WNM_SLEEP_SUBELEM_IGTK, ptr);
-			ptr += 10 + WPA_IGTK_LEN;
 		} else if (*ptr == WNM_SLEEP_SUBELEM_BIGTK) {
-			if (ptr[1] < 2 + 6 + WPA_BIGTK_LEN) {
+			if (ptr[1] < 2 + 6 +
+			    wpa_cipher_key_len(wpa_s->mgmt_group_cipher)) {
 				wpa_printf(MSG_DEBUG,
 					   "WNM: Too short BIGTK subelem");
 				break;
 			}
 			wpa_wnmsleep_install_key(wpa_s->wpa,
 						 WNM_SLEEP_SUBELEM_BIGTK, ptr);
-			ptr += 10 + WPA_BIGTK_LEN;
 		} else
 			break; /* skip the loop */
+		ptr += 2 + ptr[1];
 	}
 }
 
@@ -323,7 +375,8 @@ static void ieee802_11_rx_wnmsleep_resp(struct wpa_supplicant *wpa_s,
 #endif /* CONFIG_OCV */
 	size_t left;
 
-	if (!wpa_s->wnmsleep_used) {
+	if (wpa_s->wnmsleep_state != WNM_SLEEP_WAIT_RESP_ENTER &&
+	    wpa_s->wnmsleep_state != WNM_SLEEP_WAIT_RESP_EXIT) {
 		wpa_printf(MSG_DEBUG,
 			   "WNM: Ignore WNM-Sleep Mode Response frame since WNM-Sleep Mode operation has not been requested");
 		return;
@@ -378,6 +431,16 @@ static void ieee802_11_rx_wnmsleep_resp(struct wpa_supplicant *wpa_s,
 		return;
 	}
 
+	if (!((wnmsleep_ie->action_type == WNM_SLEEP_MODE_ENTER &&
+	       wpa_s->wnmsleep_state == WNM_SLEEP_WAIT_RESP_ENTER) ||
+	      (wnmsleep_ie->action_type == WNM_SLEEP_MODE_EXIT &&
+	       wpa_s->wnmsleep_state == WNM_SLEEP_WAIT_RESP_EXIT))) {
+		wpa_printf(MSG_DEBUG,
+			   "WNM: Ignore WNM Sleep Mode Response frame with unexpected Action Type %u",
+			   wnmsleep_ie->action_type);
+		return;
+	}
+
 #ifdef CONFIG_OCV
 	if (wnmsleep_ie->action_type == WNM_SLEEP_MODE_EXIT &&
 	    wpa_sm_ocv_enabled(wpa_s->wpa)) {
@@ -399,7 +462,7 @@ static void ieee802_11_rx_wnmsleep_resp(struct wpa_supplicant *wpa_s,
 	}
 #endif /* CONFIG_OCV */
 
-	wpa_s->wnmsleep_used = 0;
+	wpa_s->wnmsleep_state = WNM_SLEEP_IDLE;
 
 	if (wnmsleep_ie->status == WNM_STATUS_SLEEP_ACCEPT ||
 	    wnmsleep_ie->status == WNM_STATUS_SLEEP_EXIT_ACCEPT_GTK_UPDATE) {
@@ -423,6 +486,13 @@ static void ieee802_11_rx_wnmsleep_resp(struct wpa_supplicant *wpa_s,
 			wpa_drv_wnm_oper(wpa_s, WNM_SLEEP_EXIT_FAIL,
 					 wpa_s->bssid, NULL, NULL);
 	}
+}
+
+
+void wnm_sleep_mode_clear(struct wpa_supplicant *wpa_s)
+{
+	eloop_cancel_timeout(wnmsleep_mode_exit_timeout, wpa_s, NULL);
+	wpa_s->wnmsleep_state = WNM_SLEEP_IDLE;
 }
 
 
@@ -1200,6 +1270,7 @@ int wnm_scan_process(struct wpa_supplicant *wpa_s, bool pre_scan_check)
 	 */
 	if (pre_scan_check) {
 		struct os_reltime age;
+		int min_signal;
 
 		if (!bss)
 			return 0;
@@ -1207,6 +1278,24 @@ int wnm_scan_process(struct wpa_supplicant *wpa_s, bool pre_scan_check)
 		os_reltime_age(&bss->last_update, &age);
 		if (age.sec >= 10)
 			return 0;
+
+		/*
+		 * If the cached signal is below the per-band acceptable
+		 * floor, request a scan before accepting rather than
+		 * committing to the roam. On 6 GHz in particular, a cached
+		 * sample well below the floor is unlikely to represent a
+		 * usable link. See WNM_BSS_ACCEPTABLE_SIGNAL_* definitions.
+		 */
+		min_signal = wnm_min_acceptable_signal(bss->freq);
+		if (bss->level < min_signal) {
+			wpa_dbg(wpa_s, MSG_DEBUG,
+				"WNM: Candidate " MACSTR
+				" signal %d < acceptable %d for %s - request scan",
+				MAC2STR(bss->bssid), bss->level, min_signal,
+				is_6ghz_freq(bss->freq) ? "6 GHz" :
+				is_5ghz_freq(bss->freq) ? "5 GHz" : "2.4 GHz");
+			return 0;
+		}
 
 #ifndef CONFIG_NO_ROAMING
 		if (current_bss && bss != current_bss &&
@@ -1218,7 +1307,7 @@ int wnm_scan_process(struct wpa_supplicant *wpa_s, bool pre_scan_check)
 
 #ifndef CONFIG_NO_ROAMING
 	/* Apply normal roaming rules if we can stay with the current BSS */
-	if (current_bss && bss != current_bss &&
+	if (current_bss && bss && bss != current_bss &&
 	    wpa_scan_res_match(wpa_s, 0, current_bss, wpa_s->current_ssid,
 			       1, 0, false) &&
 	    !wpa_supplicant_need_to_roam_within_ess(wpa_s, current_bss, bss,

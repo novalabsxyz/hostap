@@ -55,6 +55,7 @@
 #include "acs.h"
 #include "hs20.h"
 #include "airtime_policy.h"
+#include "wifi_stats.h"
 #include "wpa_auth_kay.h"
 #include "hw_features.h"
 
@@ -300,6 +301,7 @@ int hostapd_reload_config(struct hostapd_iface *iface)
 		hostapd_clear_old(iface);
 		for (j = 0; j < iface->num_bss; j++)
 			hostapd_reload_bss(iface->bss[j]);
+		wifi_stats_reload_config(iface);
 		return 0;
 	}
 
@@ -377,6 +379,7 @@ int hostapd_reload_config(struct hostapd_iface *iface)
 	iface->conf = newconf;
 	hostapd_config_free(oldconf);
 
+	wifi_stats_reload_config(iface);
 
 	return 0;
 }
@@ -794,6 +797,7 @@ void hostapd_cleanup_iface_partial(struct hostapd_iface *iface)
 static void hostapd_cleanup_iface(struct hostapd_iface *iface)
 {
 	wpa_printf(MSG_DEBUG, "%s(%p)", __func__, iface);
+	hostapd_afc_stop(iface);
 	eloop_cancel_timeout(hostapd_interface_setup_failure_handler, iface,
 			     NULL);
 
@@ -803,6 +807,12 @@ static void hostapd_cleanup_iface(struct hostapd_iface *iface)
 
 	os_free(iface->config_fname);
 	os_free(iface->bss);
+#ifdef CONFIG_AFC
+	wpabuf_free(iface->afc_request);
+	os_free(iface->afc_response);
+	os_free(iface->afc.chan_info_list);
+	os_free(iface->afc.freq_range);
+#endif /* CONFIG_AFC */
 	wpa_printf(MSG_DEBUG, "%s: free iface=%p", __func__, iface);
 	os_free(iface);
 }
@@ -1490,6 +1500,12 @@ static int hostapd_setup_bss(struct hostapd_data *hapd, bool first,
 		return -1;
 	}
 	hapd->started = 1;
+
+#ifdef CONFIG_IEEE80211BN
+	 /* Reserve AIDs 56 to 63 in UHR for Critical Update */
+	if (hostapd_is_uhr_enabled(hapd))
+		hapd->sta_aid[1] |= 0x7F800000;
+#endif /* CONFIG_IEEE80211BN */
 
 	if (!first) {
 		u8 *addr = hapd->own_addr;
@@ -2640,6 +2656,11 @@ static int hostapd_setup_interface_complete_sync(struct hostapd_iface *iface,
 		if (iface->assisted_dfs) {
 			wpa_printf(MSG_DEBUG,
 				   "Request to start AP with assisted DFS");
+			if (hapd->started) {
+				wpa_printf(MSG_DEBUG,
+					   "AP already started, bypass assisted DFS setup request");
+				goto dfs_offload;
+			}
 		} else if (!(iface->drv_flags & WPA_DRIVER_FLAGS_DFS_OFFLOAD)) {
 			/* Handle DFS only if it is not offloaded to the driver
 			 */
@@ -2678,6 +2699,16 @@ static int hostapd_setup_interface_complete_sync(struct hostapd_iface *iface,
 			delay_apply_cfg = 1;
 		}
 #endif /* CONFIG_MESH */
+
+#ifdef CONFIG_IEEE80211AX
+		/* Check AFC for 6 GHz channels. */
+		res = hostapd_afc_handle_request(iface);
+		if (res <= 0) {
+			if (res < 0)
+				goto fail;
+			return res;
+		}
+#endif /* CONFIG_IEEE80211AX */
 
 		if (!delay_apply_cfg &&
 		    hostapd_set_freq(hapd, hapd->iconf->hw_mode, iface->freq,
@@ -2803,6 +2834,11 @@ dfs_offload:
 		}
 	}
 #endif /* CONFIG_FST */
+
+#ifdef CONFIG_AFC
+	if (iface->afc.data_valid)
+		wpa_msg(iface->bss[0]->msg_ctx, MSG_INFO, AFC_EVENT_COMPLETE);
+#endif /* CONFIG_AFC */
 
 	hostapd_set_state(iface, HAPD_IFACE_ENABLED);
 	hostapd_owe_update_trans(iface);
@@ -2984,6 +3020,8 @@ int hostapd_setup_interface(struct hostapd_iface *iface)
 		return -1;
 	}
 
+	wifi_stats_init(iface);
+
 	return 0;
 }
 
@@ -3063,6 +3101,7 @@ void hostapd_interface_deinit(struct hostapd_iface *iface)
 
 	hostapd_set_state(iface, HAPD_IFACE_DISABLED);
 
+	hostapd_afc_stop(iface);
 	eloop_cancel_timeout(channel_list_update_timeout, iface, NULL);
 	iface->wait_channel_update = 0;
 	iface->is_no_ir = false;
@@ -3084,6 +3123,8 @@ void hostapd_interface_deinit(struct hostapd_iface *iface)
 	hostapd_stop_setup_timers(iface);
 	eloop_cancel_timeout(ap_ht2040_timeout, iface, NULL);
 #endif /* NEED_AP_MLME */
+
+	wifi_stats_deinit(iface);
 }
 
 
@@ -3694,6 +3735,8 @@ int hostapd_reload_iface(struct hostapd_iface *hapd_iface)
 	for (j = 0; j < hapd_iface->num_bss; j++)
 		hostapd_reload_bss(hapd_iface->bss[j]);
 
+	wifi_stats_reload_config(hapd_iface);
+
 	return 0;
 }
 
@@ -3747,6 +3790,8 @@ int hostapd_disable_iface(struct hostapd_iface *hapd_iface)
 		hostapd_bss_link_deinit(hapd);
 		hostapd_free_hapd_data(hapd);
 	}
+
+	wifi_stats_deinit(hapd_iface);
 
 	hostapd_deinit_driver(hapd_iface->bss[0]->driver,
 			      hapd_iface->bss[0]->drv_priv, hapd_iface);
@@ -3885,7 +3930,8 @@ int hostapd_add_iface(struct hapd_interfaces *interfaces, char *buf)
 	struct hostapd_data *hapd;
 	char *ptr;
 	size_t i, j;
-	const char *conf_file = NULL, *phy_name = NULL;
+	const char *conf_file = NULL;
+	char *phy_name = NULL;
 
 	if (os_strncmp(buf, "bss_config=", 11) == 0) {
 		char *pos;
@@ -4162,6 +4208,8 @@ void hostapd_new_assoc_sta(struct hostapd_data *hapd, struct sta_info *sta,
 		return;
 #endif /* CONFIG_IEEE80211BE */
 
+	wifi_stats_new_assoc(hapd, sta);
+
 	ap_sta_clear_disconnect_timeouts(hapd, sta);
 	ap_sta_clear_assoc_timeout(hapd, sta);
 
@@ -4216,6 +4264,7 @@ void hostapd_new_assoc_sta(struct hostapd_data *hapd, struct sta_info *sta,
 			const struct wpa_ptk *ptk;
 			const u8 *pmk;
 			size_t pmk_len;
+			u16 pasn_group = PASN_GROUP_NOT_SPECIFIED;
 
 			switch (sta->auth_alg) {
 			case WLAN_AUTH_EPPKE:
@@ -4227,6 +4276,7 @@ void hostapd_new_assoc_sta(struct hostapd_data *hapd, struct sta_info *sta,
 				ptk = &sta->pasn->ptk;
 				pmk = sta->pasn->pmk;
 				pmk_len = sta->pasn->pmk_len;
+				pasn_group = sta->pasn->group;
 				break;
 #ifdef CONFIG_IEEE8021X_AUTH
 			case WLAN_AUTH_802_1X:
@@ -4242,7 +4292,7 @@ void hostapd_new_assoc_sta(struct hostapd_data *hapd, struct sta_info *sta,
 				return;
 			}
 			wpa_store_eppke_pmk_ptk_sm(sta->wpa_sm, ptk, pmk,
-						   pmk_len);
+						   pmk_len, pasn_group);
 			wpa_auth_set_ptk_rekey_timer(sta->wpa_sm);
 		}
 #endif /* CONFIG_ENC_ASSOC */
